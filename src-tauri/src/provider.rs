@@ -675,6 +675,17 @@ pub struct ProviderMeta {
     /// - "openai_responses": OpenAI Responses API 格式，需要转换
     #[serde(rename = "apiFormat", skip_serializing_if = "Option::is_none")]
     pub api_format: Option<String>,
+    /// Local routing / Stack overrides keyed by the final upstream model ID.
+    /// Unknown protocol values survive sync but are ignored by the resolver.
+    #[serde(rename = "modelApiFormats", skip_serializing_if = "Option::is_none")]
+    pub model_api_formats: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(rename = "autoModelApiFormat", skip_serializing_if = "Option::is_none")]
+    pub auto_model_api_format: Option<bool>,
+    #[serde(
+        rename = "gemini429UnlimitedRetries",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gemini_429_unlimited_retries: Option<bool>,
     /// Codex Copilot only: absent or auto prefers advertised Responses, then Chat.
     /// Legacy `apiFormat` does not imply an explicit Copilot protocol override.
     #[serde(

@@ -164,6 +164,28 @@ fn routing_cards() -> Vec<(&'static str, Value)> {
     vec![
         ("plain", card(json!({}), json!({}))),
         (
+            "automatic_model_api_format",
+            card(json!({"autoModelApiFormat": true}), json!({})),
+        ),
+        (
+            "model_api_formats",
+            card(
+                json!({"modelApiFormats": {"model": "anthropic"}}),
+                json!({}),
+            ),
+        ),
+        (
+            "empty_model_api_formats",
+            card(json!({"modelApiFormats": {}}), json!({})),
+        ),
+        (
+            "unknown_model_api_formats",
+            card(
+                json!({"modelApiFormats": {"model": "future_protocol"}}),
+                json!({}),
+            ),
+        ),
+        (
             "copilot",
             card(json!({"providerType": "github_copilot"}), json!({})),
         ),

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::{
@@ -2962,10 +2962,20 @@ fn codex_auto_virtual_spec() -> CodexCatalogModelSpec {
 /// User-configured model catalogue plus the top-level Copilot model. Auto is included only
 /// when explicitly present in the model catalogue or selected as the top-level model; the
 /// account-specific capability gate is applied by the form when it builds that catalogue.
+#[cfg(test)]
 fn codex_model_catalog_from_settings(
     settings: &Value,
     config_text: &str,
     profile: CodexCatalogToolProfile,
+) -> Result<Option<Value>, AppError> {
+    codex_model_catalog_from_settings_with_formats(settings, config_text, profile, None)
+}
+
+fn codex_model_catalog_from_settings_with_formats(
+    settings: &Value,
+    config_text: &str,
+    profile: CodexCatalogToolProfile,
+    model_api_formats: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<Value>, AppError> {
     let mut specs = codex_catalog_model_specs(settings);
     let top_model = codex_top_level_model(config_text);
@@ -2989,17 +2999,18 @@ fn codex_model_catalog_from_settings(
     if specs.is_empty() {
         return Ok(None);
     }
-    let mut catalog = codex_catalog_from_specs_for_row(&specs, config_text, profile)?;
+    let mut catalog =
+        codex_catalog_with_model_formats(&specs, config_text, profile, model_api_formats)?;
     let keep_official_speed_tiers = codex_card_keeps_official_speed_tiers(settings);
     catalog["cc_switch_official_speed_tiers"] = json!(keep_official_speed_tiers);
     if let Some(model) = codex_card_auto_review_model(settings) {
         apply_codex_auto_review_model(&mut catalog, model);
     }
     if keep_official_speed_tiers {
-        apply_codex_official_speed_tiers(&mut catalog, config_text, profile);
+        apply_codex_official_speed_tiers(&mut catalog, config_text, profile, model_api_formats);
     }
     if let Some(entries) = catalog.get_mut("models").and_then(Value::as_array_mut) {
-        apply_codex_per_model_tiers(entries, &specs, profile);
+        apply_codex_model_format_tiers(entries, &specs, profile, model_api_formats, None);
     }
     Ok(Some(catalog))
 }
@@ -3098,8 +3109,9 @@ fn apply_codex_official_speed_tiers(
     catalog: &mut Value,
     config_text: &str,
     profile: CodexCatalogToolProfile,
+    model_api_formats: Option<&BTreeMap<String, String>>,
 ) {
-    if profile != CodexCatalogToolProfile::NativeResponses
+    if (profile != CodexCatalogToolProfile::NativeResponses && model_api_formats.is_none())
         || codex_official_vendor_catalog_models(config_text, profile).is_some()
     {
         return;
@@ -3112,6 +3124,11 @@ fn apply_codex_official_speed_tiers(
         let Some(slug) = entry.get("slug").and_then(Value::as_str) else {
             continue;
         };
+        if codex_model_format_profile(profile, model_api_formats, slug)
+            != CodexCatalogToolProfile::NativeResponses
+        {
+            continue;
+        }
         // 生成时按同一规则找官方条目：找得到的行就是镜像出来的那些。
         let Some(found) = find_codex_official_model(slug, &official) else {
             continue;
@@ -3343,6 +3360,58 @@ fn is_codex_official_mirror(entry: &Value, model: &str, official: &Value) -> boo
 
 /// The catalog for one provider's models: its official vendor catalog when the
 /// gateway ships one, otherwise the profile's template.
+fn codex_model_format_profile(
+    default: CodexCatalogToolProfile,
+    formats: Option<&BTreeMap<String, String>>,
+    model: &str,
+) -> CodexCatalogToolProfile {
+    crate::proxy::providers::model_api_format::format_for_model(formats, model)
+        .map(|format| CodexCatalogToolProfile::from_api_format(Some(format)))
+        .unwrap_or(default)
+}
+
+fn codex_catalog_with_model_formats(
+    specs: &[CodexCatalogModelSpec],
+    config_text: &str,
+    default: CodexCatalogToolProfile,
+    formats: Option<&BTreeMap<String, String>>,
+) -> Result<Value, AppError> {
+    if formats.is_none_or(|formats| formats.is_empty()) {
+        return codex_catalog_from_specs_for_row(specs, config_text, default);
+    }
+    let mut entries = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        let profile = codex_model_format_profile(default, formats, &spec.model);
+        let mut catalog =
+            codex_catalog_from_specs_for_row(std::slice::from_ref(spec), config_text, profile)?;
+        if let Some(Value::Array(models)) = catalog.get_mut("models") {
+            for mut entry in models.drain(..) {
+                entry["priority"] = json!(1000 + index);
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(json!({ "models": entries }))
+}
+
+fn apply_codex_model_format_tiers(
+    entries: &mut [Value],
+    specs: &[CodexCatalogModelSpec],
+    default: CodexCatalogToolProfile,
+    formats: Option<&BTreeMap<String, String>>,
+    follows_codex_default: Option<bool>,
+) {
+    for (entry, spec) in entries.iter_mut().zip(specs) {
+        let profile = codex_model_format_profile(default, formats, &spec.model);
+        let entries = std::slice::from_mut(entry);
+        let specs = std::slice::from_ref(spec);
+        if let Some(follows_codex_default) = follows_codex_default {
+            apply_codex_responses_lite(entries, specs, profile, follows_codex_default);
+        }
+        apply_codex_per_model_tiers(entries, specs, profile);
+    }
+}
+
 fn codex_catalog_from_specs_for_row(
     specs: &[CodexCatalogModelSpec],
     config_text: &str,
@@ -3501,9 +3570,15 @@ pub(crate) fn plan_codex_model_catalog(
     settings: &Value,
     config_text: &str,
     profile: CodexCatalogToolProfile,
+    model_api_formats: Option<&BTreeMap<String, String>>,
 ) -> Result<CodexCatalogPlan, AppError> {
     Ok(CodexCatalogPlan {
-        catalog: codex_model_catalog_from_settings(settings, config_text, profile)?,
+        catalog: codex_model_catalog_from_settings_with_formats(
+            settings,
+            config_text,
+            profile,
+            model_api_formats,
+        )?,
     })
 }
 
@@ -3558,6 +3633,7 @@ pub(crate) fn codex_published_models(settings: &Value, config_text: &str) -> Vec
 /// 合并目录里的一家第三方供应商。
 pub(crate) struct CodexCatalogRow<'a> {
     pub settings: &'a Value,
+    pub model_api_formats: Option<&'a BTreeMap<String, String>>,
     /// 这一家归一化后的配置（`CodexProjection::catalog_input_text`）：地址、模型名、窗口。
     pub config_text: &'a str,
     /// 这一家自己的工具 profile：各家的请求走各自的转换，目录要和转换对得上。
@@ -3733,7 +3809,12 @@ pub(crate) fn codex_stack_third_party_rows(
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let catalog = codex_catalog_from_specs_for_row(&specs, row.config_text, row.profile)?;
+    let catalog = codex_catalog_with_model_formats(
+        &specs,
+        row.config_text,
+        row.profile,
+        row.model_api_formats,
+    )?;
     let mut entries = match catalog {
         Value::Object(mut obj) => match obj.remove("models") {
             Some(Value::Array(entries)) => entries,
@@ -3746,8 +3827,13 @@ pub(crate) fn codex_stack_third_party_rows(
     for entry in &mut entries {
         sink_row_windows(entry, &windows, true);
     }
-    apply_codex_responses_lite(&mut entries, &specs, row.profile, follows_codex_default);
-    apply_codex_per_model_tiers(&mut entries, &specs, row.profile);
+    apply_codex_model_format_tiers(
+        &mut entries,
+        &specs,
+        row.profile,
+        row.model_api_formats,
+        Some(follows_codex_default),
+    );
     Ok(entries)
 }
 

@@ -9,6 +9,474 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod model_api_formats {
+    use super::*;
+    use axum::http::Uri;
+    use tokio::sync::Mutex;
+
+    struct Seen {
+        path: String,
+        headers: HeaderMap,
+        body: Value,
+    }
+
+    async fn gateway(status: StatusCode) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let seen = seen.clone();
+            move |uri: Uri, headers: HeaderMap, body: Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let model = body["model"].clone();
+                    let streaming = body["stream"] == true;
+                    let path = uri.path().to_string();
+                    let response = if path.contains(":generateContent") || path.contains(":streamGenerateContent") {
+                        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}})
+                    } else if path.ends_with("/chat/completions") {
+                        json!({"id": "chat-1", "model": model, "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}})
+                    } else if path.ends_with("/messages") {
+                        json!({"id": "msg-1", "type": "message", "role": "assistant", "model": model, "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 2, "output_tokens": 1}})
+                    } else {
+                        json!({"id": "resp-1", "object": "response", "status": "completed", "model": model, "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}], "usage": {"input_tokens": 2, "output_tokens": 1}})
+                    };
+                    let (content_type, response) = if streaming {
+                        let events = if path.ends_with("/chat/completions") {
+                            format!("data: {}\n\ndata: [DONE]\n\n", json!({"id": "chat-1", "model": model, "choices": [{"delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}))
+                        } else if path.ends_with("/messages") {
+                            format!("event: message_start\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", json!({"type": "message_start", "message": response}))
+                        } else {
+                            format!("event: response.completed\ndata: {}\n\n", json!({"type": "response.completed", "response": response}))
+                        };
+                        ("text/event-stream", events)
+                    } else {
+                        ("application/json", response.to_string())
+                    };
+                    seen.lock().await.push(Seen { path, headers, body });
+                    (status, [(http::header::CONTENT_TYPE, content_type)], response)
+                }
+            }
+        });
+        (serve_upstream(app).await, seen)
+    }
+
+    fn provider(app: &AppType, base: &str) -> Provider {
+        let mut provider = test_provider_with_type(None);
+        provider.meta = Some(
+            serde_json::from_value(json!({
+                "apiFormat": "openai_responses",
+                "modelApiFormats": { "chat-model": "openai_chat", "messages-model": "anthropic" },
+                "apiKeyField": "ANTHROPIC_API_KEY"
+            }))
+            .unwrap(),
+        );
+        provider.settings_config = if matches!(app, AppType::Codex) {
+            json!({"auth": {"OPENAI_API_KEY": "sk-shared"}, "config": format!("model_provider = \"custom\"\nmodel = \"inherited-model\"\n[model_providers.custom]\nname = \"Gateway\"\nbase_url = \"{base}/v1\"\nwire_api = \"responses\"\n"), "modelCatalog": {"models": [{"model":"chat-model"},{"model":"messages-model"},{"model":"inherited-model"}]}})
+        } else {
+            json!({"env": {"ANTHROPIC_BASE_URL": format!("{base}/v1"), "ANTHROPIC_API_KEY": "sk-shared"}})
+        };
+        provider
+    }
+
+    fn request(app: &AppType, model: &str, stream: bool) -> (&'static str, Value) {
+        if matches!(app, AppType::Codex) {
+            (
+                "/v1/responses",
+                json!({"model": model, "input": [{"role":"user","content":[{"type":"input_text","text":"hi"}]}], "stream": stream}),
+            )
+        } else {
+            (
+                "/v1/messages",
+                json!({"model": model, "messages": [{"role":"user","content":"hi"}], "max_tokens": 128, "stream": stream}),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_route_each_protocol_and_preserve_response_context() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, seen) = gateway(StatusCode::OK).await;
+        for app in [AppType::Claude, AppType::Codex] {
+            let provider = provider(&app, &base);
+            for stream in [false, true] {
+                for (model, format, path, codex_format) in [
+                    (
+                        "chat-model",
+                        "openai_chat",
+                        "/v1/chat/completions",
+                        CodexUpstreamFormat::ChatCompletions,
+                    ),
+                    (
+                        "messages-model[1M]",
+                        "anthropic",
+                        "/v1/messages",
+                        CodexUpstreamFormat::Anthropic,
+                    ),
+                    (
+                        "inherited-model",
+                        "openai_responses",
+                        "/v1/responses",
+                        CodexUpstreamFormat::NativeResponses,
+                    ),
+                ] {
+                    let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+                    let (endpoint, body) = request(&app, model, stream);
+                    let result = forwarder
+                        .forward_with_retry(
+                            &app,
+                            http::Method::POST,
+                            endpoint,
+                            wire_body(body),
+                            HeaderMap::new(),
+                            Extensions::new(),
+                            std::slice::from_ref(&provider),
+                        )
+                        .await
+                        .map_err(|failure| failure.error)
+                        .expect("forward");
+                    if matches!(app, AppType::Codex) {
+                        assert_eq!(result.codex_upstream_format, Some(codex_format));
+                    } else {
+                        assert_eq!(result.claude_api_format.as_deref(), Some(format));
+                    }
+                    let captured = seen.lock().await.pop().unwrap();
+                    assert_eq!(captured.path, path, "{app:?}, {model}, stream={stream}");
+                    assert_eq!(
+                        captured.body["model"],
+                        super::super::super::model_mapper::strip_one_m_suffix_for_upstream(model)
+                    );
+                    if format == "openai_responses" {
+                        assert!(captured.body.get("input").is_some());
+                    } else {
+                        assert!(captured.body.get("messages").is_some());
+                        assert!(captured.body.get("input").is_none());
+                    }
+                    if format == "anthropic" {
+                        assert_eq!(captured.headers["x-api-key"], "sk-shared");
+                        assert!(captured.headers.contains_key("anthropic-version"));
+                    } else {
+                        assert_eq!(captured.headers["authorization"], "Bearer sk-shared");
+                        assert!(!captured.headers.contains_key("x-api-key"));
+                    }
+                    assert_eq!(
+                        provider.meta.as_ref().unwrap().api_format.as_deref(),
+                        Some("openai_responses")
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_resolve_after_aliases_stack_and_failover_mapping() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, seen) = gateway(StatusCode::OK).await;
+        let (failing_base, failed_seen) = gateway(StatusCode::SERVICE_UNAVAILABLE).await;
+        for app in [AppType::Claude, AppType::Codex] {
+            let mut target = provider(&app, &base);
+            target.id = "target".into();
+            if matches!(app, AppType::Claude) {
+                target.settings_config["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] =
+                    json!("messages-model");
+            }
+            let alias = if matches!(app, AppType::Claude) {
+                "claude-sonnet-4-5"
+            } else {
+                "chat-model"
+            };
+            let (endpoint, body) = request(&app, alias, false);
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            forwarder
+                .forward_with_retry(
+                    &app,
+                    http::Method::POST,
+                    endpoint,
+                    wire_body(body),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    std::slice::from_ref(&target),
+                )
+                .await
+                .map_err(|failure| failure.error)
+                .expect("mapped request");
+            assert_eq!(
+                seen.lock().await.pop().unwrap().path,
+                if matches!(app, AppType::Claude) {
+                    "/v1/messages"
+                } else {
+                    "/v1/chat/completions"
+                }
+            );
+
+            let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            forwarder.stack_request = true;
+            let (endpoint, body) = request(&app, "chat-model", false);
+            forwarder
+                .forward_with_retry(
+                    &app,
+                    http::Method::POST,
+                    endpoint,
+                    wire_body(body),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    std::slice::from_ref(&target),
+                )
+                .await
+                .map_err(|failure| failure.error)
+                .expect("Stack request");
+            assert_eq!(
+                seen.lock().await.pop().unwrap().path,
+                "/v1/chat/completions"
+            );
+
+            let mut first = provider(&app, &failing_base);
+            first.id = "first".into();
+            if matches!(app, AppType::Codex) {
+                target.settings_config["config"] = json!(target.settings_config["config"]
+                    .as_str()
+                    .unwrap()
+                    .replace("inherited-model", "messages-model"));
+                target.settings_config["modelCatalog"] =
+                    json!({"models": [{"model":"messages-model"}]});
+            }
+            let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            forwarder.current_provider_id_at_start = "first".into();
+            forwarder.max_attempts = 2;
+            forwarder.failover_chain = true;
+            let (endpoint, body) = request(
+                &app,
+                if matches!(app, AppType::Claude) {
+                    alias
+                } else {
+                    "chat-model"
+                },
+                false,
+            );
+            let result = forwarder
+                .forward_with_retry(
+                    &app,
+                    http::Method::POST,
+                    endpoint,
+                    wire_body(body),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    &[first, target],
+                )
+                .await
+                .map_err(|failure| failure.error)
+                .expect("failover request");
+            assert_eq!(result.provider.id, "target");
+            assert_eq!(seen.lock().await.pop().unwrap().path, "/v1/messages");
+            assert!(!failed_seen.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_concurrent_requests_do_not_share_protocol_state() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, seen) = gateway(StatusCode::OK).await;
+        let app = AppType::Codex;
+        let provider = provider(&app, &base);
+        let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        let (_, chat) = request(&app, "chat-model", false);
+        let (_, messages) = request(&app, "messages-model", false);
+        let providers = std::slice::from_ref(&provider);
+        let (chat, messages) = tokio::join!(
+            forwarder.forward_with_retry(
+                &app,
+                http::Method::POST,
+                "/v1/responses",
+                wire_body(chat),
+                HeaderMap::new(),
+                Extensions::new(),
+                providers
+            ),
+            forwarder.forward_with_retry(
+                &app,
+                http::Method::POST,
+                "/v1/responses",
+                wire_body(messages),
+                HeaderMap::new(),
+                Extensions::new(),
+                providers
+            ),
+        );
+        assert_eq!(
+            chat.map_err(|error| error.error)
+                .unwrap()
+                .codex_upstream_format,
+            Some(CodexUpstreamFormat::ChatCompletions)
+        );
+        assert_eq!(
+            messages
+                .map_err(|error| error.error)
+                .unwrap()
+                .codex_upstream_format,
+            Some(CodexUpstreamFormat::Anthropic)
+        );
+        let captured = seen.lock().await;
+        assert_eq!(captured.len(), 2);
+        assert!(captured
+            .iter()
+            .any(|request| request.path == "/v1/chat/completions"
+                && request.body["model"] == "chat-model"));
+        assert!(captured
+            .iter()
+            .any(|request| request.path == "/v1/messages"
+                && request.body["model"] == "messages-model"));
+        assert_eq!(
+            provider.meta.as_ref().unwrap().api_format.as_deref(),
+            Some("openai_responses")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_automatic_protocols_use_final_model_and_streaming_chat() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, seen) = gateway(StatusCode::OK).await;
+        for app in [AppType::Claude, AppType::Codex] {
+            let mut provider = provider(&app, &base);
+            provider.meta.as_mut().unwrap().auto_model_api_format = Some(true);
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            for (model, format) in [
+                ("gemini-3-pro", CodexUpstreamFormat::GeminiNative),
+                ("gpt-5.5", CodexUpstreamFormat::NativeResponses),
+                ("deepseek-model", CodexUpstreamFormat::ChatCompletions),
+                ("messages-model", CodexUpstreamFormat::Anthropic),
+            ] {
+                let (endpoint, body) = request(&app, model, false);
+                let result = forwarder
+                    .forward_with_retry(
+                        &app,
+                        http::Method::POST,
+                        endpoint,
+                        wire_body(body),
+                        HeaderMap::new(),
+                        Extensions::new(),
+                        std::slice::from_ref(&provider),
+                    )
+                    .await
+                    .map_err(|error| error.error)
+                    .expect("automatic protocol");
+                if matches!(app, AppType::Codex) {
+                    assert_eq!(result.codex_upstream_format, Some(format));
+                }
+                let captured = seen.lock().await.pop().unwrap();
+                match format {
+                    CodexUpstreamFormat::GeminiNative => {
+                        assert!(captured.path.contains("gemini-3-pro:generateContent"));
+                        assert!(captured.body.get("contents").is_some());
+                    }
+                    CodexUpstreamFormat::NativeResponses => {
+                        assert_eq!(captured.path, "/v1/responses")
+                    }
+                    CodexUpstreamFormat::ChatCompletions => {
+                        assert_eq!(captured.path, "/v1/chat/completions");
+                        assert_eq!(captured.body["stream"], true);
+                        // Client asked for JSON; the upstream stream has already
+                        // been restored before the protocol-specific handler.
+                        assert!(!result.response.is_sse());
+                    }
+                    CodexUpstreamFormat::Anthropic => assert_eq!(captured.path, "/v1/messages"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_gemini_429_retries_every_two_seconds_and_stops_at_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (failures, model, expected_requests, successful, unlimited) in [
+            (2, "gemini-3-pro", 3, true, false),
+            (10, "gemini-3-pro", 6, false, false),
+            (7, "gemini-3-pro", 8, true, true),
+            (2, "gpt-5.5", 1, false, false),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let count = Arc::new(AtomicUsize::new(0));
+            let app = axum::Router::new().fallback({
+                let seen = seen.clone();
+                let count = count.clone();
+                move |body: Bytes| {
+                    let seen = seen.clone();
+                    let count = count.clone();
+                    async move {
+                        seen.lock().await.push((tokio::time::Instant::now(), body));
+                        let limited = count.fetch_add(1, Ordering::SeqCst) < failures;
+                        (if limited { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK },
+                            [(http::header::CONTENT_TYPE, "application/json")],
+                            if limited { json!({"error": {"code": 429, "message": "rate limited"}}) }
+                            else { json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}) }.to_string())
+                    }
+                }
+            });
+            let base = serve_upstream(app).await;
+            let mut provider = provider(&AppType::Codex, &base);
+            provider.meta.as_mut().unwrap().auto_model_api_format = Some(true);
+            if unlimited {
+                provider.meta.as_mut().unwrap().gemini_429_unlimited_retries = Some(true);
+            }
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+            let (endpoint, body) = request(&AppType::Codex, model, false);
+            let result = forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    endpoint,
+                    wire_body(body),
+                    HeaderMap::new(),
+                    Extensions::new(),
+                    std::slice::from_ref(&provider),
+                )
+                .await;
+            assert_eq!(result.is_ok(), successful);
+            assert_eq!(count.load(Ordering::SeqCst), expected_requests);
+            let captured = seen.lock().await;
+            for pair in captured.windows(2) {
+                assert!(pair[1].0.duration_since(pair[0].0) >= Duration::from_secs(2));
+                assert_eq!(
+                    pair[0].1, pair[1].1,
+                    "retry must keep the same upstream body"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn model_api_formats_unlimited_gemini_retries_stop_when_request_is_cancelled() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (base, seen) = gateway(StatusCode::TOO_MANY_REQUESTS).await;
+        let mut provider = provider(&AppType::Codex, &base);
+        provider.meta.as_mut().unwrap().auto_model_api_format = Some(true);
+        provider.meta.as_mut().unwrap().gemini_429_unlimited_retries = Some(true);
+        let forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+        let (endpoint, body) = request(&AppType::Codex, "gemini-3-pro", false);
+        let result = tokio::time::timeout(
+            Duration::from_millis(2500),
+            forwarder.forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                endpoint,
+                wire_body(body),
+                HeaderMap::new(),
+                Extensions::new(),
+                std::slice::from_ref(&provider),
+            ),
+        )
+        .await;
+        assert!(result.is_err(), "the upstream remains rate limited");
+        let count = seen.lock().await.len();
+        assert!(count > 0);
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(
+            seen.lock().await.len(),
+            count,
+            "cancelled request must not retry in the background"
+        );
+    }
+}
+
 #[test]
 fn thinking_rectifiers_allow_openrouter_but_signature_gate_unchanged() {
     use crate::proxy::providers::ProviderType;

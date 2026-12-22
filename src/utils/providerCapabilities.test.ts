@@ -13,6 +13,34 @@ function mkProvider(overrides: Partial<Provider> = {}): Provider {
   return { id: "p1", name: "Test", settingsConfig: {}, ...overrides };
 }
 
+describe("model API formats require routing", () => {
+  it.each(["claude", "codex"] as const)(
+    "marks %s cards with model overrides",
+    (app) => {
+      expect(
+        providerNeedsRouting(
+          app,
+          mkProvider({ meta: { modelApiFormats: { model: "anthropic" } } }),
+        ),
+      ).toBe(true);
+      expect(
+        providerNeedsRouting(
+          app,
+          mkProvider({ meta: { modelApiFormats: {} } }),
+        ),
+      ).toBe(false);
+      expect(
+        providerNeedsRouting(
+          app,
+          mkProvider({
+            meta: { modelApiFormats: { model: "future_protocol" } },
+          }),
+        ),
+      ).toBe(false);
+    },
+  );
+});
+
 describe("Kimi official account identity", () => {
   it.each([
     "oauth/kimi-code",

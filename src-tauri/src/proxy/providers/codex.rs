@@ -616,7 +616,16 @@ pub fn apply_codex_upstream_model(provider: &Provider, body: &mut JsonValue) -> 
         .map(str::trim)
         .filter(|model| !model.is_empty())
     {
-        if catalog_model_ids.contains(request_model) {
+        let normalized = super::super::model_mapper::strip_one_m_suffix_for_upstream(request_model);
+        if catalog_model_ids.contains(request_model)
+            || super::model_api_format::automatic(provider)
+            || catalog_model_ids.contains(normalized)
+            || super::model_api_format::format_for_model(
+                super::model_api_format::overrides(provider),
+                request_model,
+            )
+            .is_some()
+        {
             return Some(request_model.to_string());
         }
     }

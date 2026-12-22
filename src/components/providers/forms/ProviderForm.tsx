@@ -114,6 +114,11 @@ import { Label } from "@/components/ui/label";
 import { ProviderPresetSelector } from "./ProviderPresetSelector";
 import { BasicFormFields } from "./BasicFormFields";
 import {
+  ModelApiFormatsField,
+  buildModelApiFormats,
+  modelApiFormatRows,
+} from "./ModelApiFormatsField";
+import {
   ClaudeFormFields,
   type ClaudeFormFieldsActions,
 } from "./ClaudeFormFields";
@@ -599,6 +604,13 @@ function ProviderFormFull({
       toUpstreamStreamModeChoice(initialData?.meta?.upstreamStreamMode),
     );
     setClaudeStackRows(initialClaudeStackRows(initialData?.meta?.stackModels));
+    setModelFormatRows(modelApiFormatRows(initialData?.meta?.modelApiFormats));
+    setUnlimitedGeminiRetries(
+      initialData?.meta?.gemini429UnlimitedRetries === true,
+    );
+    setAutomaticModelFormat(
+      initialData ? initialData.meta?.autoModelApiFormat === true : true,
+    );
   }, [appId, initialData, supportsFullUrl]);
 
   const defaultValues: ProviderFormData = useMemo(
@@ -749,6 +761,7 @@ function ProviderFormFull({
 
   const handleApiFormatChange = useCallback((format: ClaudeApiFormat) => {
     setLocalApiFormat(format);
+    setAutomaticModelFormat(false);
   }, []);
 
   const handleApiKeyFieldChange = useCallback(
@@ -837,6 +850,16 @@ function ProviderFormFull({
     );
   const [customUserAgent, setCustomUserAgent] = useState<string>(
     () => initialData?.meta?.customUserAgent ?? "",
+  );
+  const [modelFormatRows, setModelFormatRows] = useState(() =>
+    modelApiFormatRows(initialData?.meta?.modelApiFormats),
+  );
+  const modelFormatConfig = buildModelApiFormats(modelFormatRows);
+  const [unlimitedGeminiRetries, setUnlimitedGeminiRetries] = useState(
+    initialData?.meta?.gemini429UnlimitedRetries === true,
+  );
+  const [automaticModelFormat, setAutomaticModelFormat] = useState(() =>
+    initialData ? initialData.meta?.autoModelApiFormat === true : true,
   );
   const [billingMultiplier, setBillingMultiplier] = useState(
     initialData?.meta?.billingMultiplier ?? "",
@@ -1016,6 +1039,7 @@ function ProviderFormFull({
   const handleCodexApiFormatChange = useCallback(
     (format: CodexApiFormat) => {
       setLocalCodexApiFormat(format);
+      setAutomaticModelFormat(false);
       ensureCodexResponsesWireApi();
     },
     [ensureCodexResponsesWireApi],
@@ -1864,6 +1888,25 @@ function ProviderFormFull({
   };
 
   const handleSubmit = async (values: ProviderFormData) => {
+    if (
+      (appId === "claude" || appId === "codex") &&
+      category !== "official" &&
+      !isCopilotProvider &&
+      !isClaudeCodexOauthProvider &&
+      !isXaiOauthProvider
+    ) {
+      if (modelFormatConfig.error) {
+        toast.error(t(`modelApiFormats.${modelFormatConfig.error}`));
+        return;
+      }
+      if (
+        localIsFullUrl &&
+        (modelFormatConfig.formats || automaticModelFormat)
+      ) {
+        toast.error(t("modelApiFormats.fullUrlConflict"));
+        return;
+      }
+    }
     // 客户端里有没有这个标识还不知道时，下面的检查会误报
     if (isProviderKeyLockStateLoading) {
       toast.error(t("providerForm.providerKeyStatusLoading"));
@@ -2307,7 +2350,34 @@ function ProviderFormFull({
 
     const nextMeta: ProviderMeta = {
       ...(baseMeta ?? {}),
+      modelApiFormats:
+        (appId === "claude" || appId === "codex") &&
+        category !== "official" &&
+        !isCopilotProviderForSubmit &&
+        !isClaudeCodexOauthProvider &&
+        !isXaiOauthProvider
+          ? modelFormatConfig.formats
+          : baseMeta?.modelApiFormats,
       opencodeConfigFormat: isNativeOpencode ? "v2" : undefined,
+      gemini429UnlimitedRetries:
+        (appId === "claude" || appId === "codex") &&
+        category !== "official" &&
+        !isCopilotProviderForSubmit &&
+        !isClaudeCodexOauthProvider &&
+        !isXaiOauthProvider &&
+        unlimitedGeminiRetries
+          ? true
+          : undefined,
+      autoModelApiFormat:
+        (appId === "claude" || appId === "codex") &&
+        category !== "official" &&
+        category !== "cloud_provider" &&
+        !isCopilotProviderForSubmit &&
+        !isClaudeCodexOauthProvider &&
+        !isXaiOauthProvider &&
+        automaticModelFormat
+          ? true
+          : undefined,
       // Claude Code、Codex、Gemini CLI 的通用配置片段已冻结：沿用行里原有的标记，新增时
       // 由后端写 true（兼容旧版）。
       commonConfigEnabled:
@@ -2600,6 +2670,8 @@ function ProviderFormFull({
   });
 
   const handlePresetChange = (value: string) => {
+    setUnlimitedGeminiRetries(false);
+    setAutomaticModelFormat(value === "custom");
     setSelectedPresetId(value);
     // Stack 模型是这家自己的：换预设后回到跟着新预设的模型映射。
     setClaudeStackRows(null);
@@ -3108,6 +3180,41 @@ function ProviderFormFull({
               )}
             </>
           )}
+
+          {(appId === "claude" || appId === "codex") &&
+            category !== "official" &&
+            !isCopilotProvider &&
+            !isClaudeCodexOauthProvider &&
+            !isXaiOauthProvider && (
+              <ModelApiFormatsField
+                rows={modelFormatRows}
+                onChange={setModelFormatRows}
+                automatic={automaticModelFormat}
+                onAutomaticChange={setAutomaticModelFormat}
+                unlimitedGeminiRetries={unlimitedGeminiRetries}
+                onUnlimitedGeminiRetriesChange={setUnlimitedGeminiRetries}
+                defaultFormat={
+                  appId === "claude" ? localApiFormat : localCodexApiFormat
+                }
+                models={
+                  appId === "claude"
+                    ? [
+                        claudeModel,
+                        defaultHaikuModel,
+                        defaultSonnetModel,
+                        defaultOpusModel,
+                        defaultFableModel,
+                        subagentModel,
+                        ...shownClaudeStackRows.map((row) => row.model),
+                      ]
+                    : [
+                        codexModel,
+                        ...codexCatalogModels.map((row) => row.model),
+                      ]
+                }
+                isFullUrl={localIsFullUrl}
+              />
+            )}
 
           {usesGeminiStyleForm(appId) && (
             <GeminiFormFields

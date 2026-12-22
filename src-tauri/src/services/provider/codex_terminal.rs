@@ -220,7 +220,8 @@ fn build(provider: &Provider, live_text: &str) -> Result<CodexTerminalLaunch, Ap
         let config_text = projection.catalog_input_text();
         let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(provider);
         let mut catalog =
-            plan_codex_model_catalog(&provider.settings_config, &config_text, profile)?.catalog;
+            plan_codex_model_catalog(&provider.settings_config, &config_text, profile, None)?
+                .catalog;
         // 切换时没有目录的卡会删掉 `model_catalog_json`，`-c` 删不掉：上一家留着指针就给这张卡
         // 的模型生成一份目录盖过去，否则 Codex 只认上一家的模型。
         if catalog.is_none() && live.get("model_catalog_json").is_some() {

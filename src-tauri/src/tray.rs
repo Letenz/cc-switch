@@ -1627,6 +1627,7 @@ pub(crate) fn provider_needs_routing(app: &AppType, provider: &Provider) -> bool
     let meta = provider.meta.as_ref();
     let managed_oauth = ProviderKind::declared(provider).is_some();
     let full_url = meta.and_then(|meta| meta.is_full_url) == Some(true);
+    let model_formats = crate::proxy::providers::model_api_format::has_overrides(provider);
     let api_format = meta
         .and_then(|meta| meta.api_format.as_deref())
         .filter(|fmt| !fmt.is_empty());
@@ -1638,10 +1639,14 @@ pub(crate) fn provider_needs_routing(app: &AppType, provider: &Provider) -> bool
                     .is_some_and(|mode| *mode == crate::provider::ClaudeDesktopMode::Proxy)
         }
         AppType::Claude => {
-            managed_oauth || full_url || api_format.is_some_and(|f| f != "anthropic")
+            managed_oauth
+                || model_formats
+                || full_url
+                || api_format.is_some_and(|f| f != "anthropic")
         }
         AppType::Codex | AppType::GrokBuild => {
             managed_oauth
+                || model_formats
                 || full_url
                 || matches!(
                     api_format,

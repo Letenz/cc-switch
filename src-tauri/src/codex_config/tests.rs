@@ -1,4 +1,62 @@
 use super::*;
+
+#[test]
+fn model_api_formats_catalog_matches_each_models_transport_in_single_and_stack_modes() {
+    let settings = json!({"modelCatalog": {"models": [
+        {"model": "messages-model[1M]", "contextWindow": 1_000_000, "fast": true, "lite": true},
+        {"model": "chat-model", "displayName": "Chat", "reasoningLevels": ["low", "high"]},
+        {"model": "inherited-model"},
+        {"model": "future-model"}
+    ]}});
+    let formats = BTreeMap::from([
+        ("messages-model".into(), "anthropic".into()),
+        ("chat-model".into(), "openai_chat".into()),
+        ("future-model".into(), "unknown_future_format".into()),
+    ]);
+    let default = CodexCatalogToolProfile::NativeResponses;
+    let single = plan_codex_model_catalog(&settings, "", default, Some(&formats))
+        .unwrap()
+        .catalog
+        .unwrap();
+    let stack = codex_stack_third_party_rows(&CodexCatalogRow {
+        settings: &settings,
+        config_text: "",
+        profile: default,
+        model_api_formats: Some(&formats),
+    })
+    .unwrap();
+    for entries in [
+        single["models"].as_array().unwrap().as_slice(),
+        stack.as_slice(),
+    ] {
+        assert_eq!(entries.len(), 4);
+        for (index, (model, profile)) in [
+            ("messages-model[1M]", CodexCatalogToolProfile::Anthropic),
+            ("chat-model", CodexCatalogToolProfile::ProxyChat),
+            ("inherited-model", default),
+            ("future-model", default),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let spec = codex_catalog_model_specs(&settings)[index].clone();
+            let baseline = codex_catalog_from_specs_for_row(&[spec], "", *profile).unwrap();
+            assert_eq!(entries[index]["slug"], *model);
+            assert_eq!(
+                entries[index]["apply_patch_tool_type"],
+                baseline["models"][0]["apply_patch_tool_type"]
+            );
+            assert_eq!(entries[index]["priority"], json!(1000 + index));
+            assert_eq!(
+                entries[index]["supported_reasoning_levels"],
+                baseline["models"][0]["supported_reasoning_levels"]
+            );
+        }
+        assert_eq!(entries[0]["context_window"], 1_000_000);
+        assert_ne!(entries[0]["use_responses_lite"], json!(true));
+        assert_eq!(entries[1]["display_name"], "Chat");
+    }
+}
 use crate::test_support::TestHome;
 use serde_json::json;
 use serial_test::serial;
@@ -1943,7 +2001,7 @@ fn catalog_web_search_policy_with_and_without_explicit_models() {
                 disabled,
                 "{profile:?}, explicit catalog={has_explicit_catalog}"
             );
-            let catalog = plan_codex_model_catalog(&settings, config, profile)
+            let catalog = plan_codex_model_catalog(&settings, config, profile, None)
                 .unwrap()
                 .catalog;
             if has_explicit_catalog || matches!(profile, CodexCatalogToolProfile::Copilot) {
@@ -2422,6 +2480,7 @@ fn absent_or_invalid_route_speed_tiers_are_explicitly_disabled() {
             .unwrap();
             let stack = plan_codex_stack_catalog(
                 CodexStackRoute::ThirdParty(CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &route,
                     config_text: "",
                     profile: CodexCatalogToolProfile::NativeResponses,
@@ -2430,6 +2489,7 @@ fn absent_or_invalid_route_speed_tiers_are_explicitly_disabled() {
                     key: "relay",
                     provider_name: "Relay",
                     row: CodexCatalogRow {
+                        model_api_formats: None,
                         settings: &member,
                         config_text: "",
                         profile: CodexCatalogToolProfile::NativeResponses,
@@ -2473,6 +2533,7 @@ fn provider_speed_tiers_recover_across_direct_and_stack_catalogs() {
             let member = json!({"modelCatalog": {"officialSpeedTiers": member_fast, "models": [{"model": "gpt-5.5", "fast": true}]}});
             let stack = plan_codex_stack_catalog(
                 CodexStackRoute::ThirdParty(CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &route,
                     config_text: "",
                     profile: CodexCatalogToolProfile::NativeResponses,
@@ -2481,6 +2542,7 @@ fn provider_speed_tiers_recover_across_direct_and_stack_catalogs() {
                     key: "relay",
                     provider_name: "Relay",
                     row: CodexCatalogRow {
+                        model_api_formats: None,
                         settings: &member,
                         config_text: "",
                         profile: CodexCatalogToolProfile::NativeResponses,
@@ -2722,6 +2784,7 @@ fn gemini_context_windows_and_compaction_limits_agree_in_every_catalog_mode() {
 
             let stacked = plan_codex_stack_catalog(
                 CodexStackRoute::ThirdParty(CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &json!({}),
                     config_text: "",
                     profile,
@@ -2730,6 +2793,7 @@ fn gemini_context_windows_and_compaction_limits_agree_in_every_catalog_mode() {
                     key: "gemini",
                     provider_name: "Gemini",
                     row: CodexCatalogRow {
+                        model_api_formats: None,
                         settings: &settings,
                         config_text: "",
                         profile,
@@ -2817,6 +2881,7 @@ fn stacked_official_gpt_rows_keep_each_providers_context_window() {
         ] } });
         let catalog = plan_codex_stack_catalog(
             CodexStackRoute::ThirdParty(CodexCatalogRow {
+                model_api_formats: None,
                 settings: &route,
                 config_text: "",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -2825,6 +2890,7 @@ fn stacked_official_gpt_rows_keep_each_providers_context_window() {
                 key: "relay",
                 provider_name: "Relay",
                 row: CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &member,
                     config_text: "",
                     profile: CodexCatalogToolProfile::ProxyChat,
@@ -2917,6 +2983,7 @@ fn per_model_fast_reuses_official_tiers_for_official_models() {
 fn per_model_tiers_work_in_stack_and_not_converted_profiles() {
     let settings = json!({ "modelCatalog": { "models": [{ "model": "example", "fast": true, "lite": true }] } });
     let native = codex_stack_third_party_rows(&CodexCatalogRow {
+        model_api_formats: None,
         settings: &settings,
         config_text: "",
         profile: CodexCatalogToolProfile::NativeResponses,
@@ -2929,6 +2996,7 @@ fn per_model_tiers_work_in_stack_and_not_converted_profiles() {
         CodexCatalogToolProfile::Anthropic,
     ] {
         let rows = codex_stack_third_party_rows(&CodexCatalogRow {
+            model_api_formats: None,
             settings: &settings,
             config_text: "",
             profile,
@@ -2956,6 +3024,7 @@ fn direct_and_stacked_tier_defaults_and_overrides_follow_existing_contract() {
         .unwrap();
         let stack = plan_codex_stack_catalog(
             CodexStackRoute::ThirdParty(CodexCatalogRow {
+                model_api_formats: None,
                 settings: &settings,
                 config_text: "",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -3101,6 +3170,7 @@ fn stacked_rows_group_history_by_the_chosen_tool_mode() {
         ] } });
         let catalog = plan_codex_stack_catalog(
             CodexStackRoute::ThirdParty(CodexCatalogRow {
+                model_api_formats: None,
                 settings: &settings,
                 config_text: "",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -3191,6 +3261,7 @@ fn stacked_gpt_rows_mirror_under_their_prefixed_id() {
         let member = json!({ "modelCatalog": { "models": [{ "model": "gpt-6-sol" }] } });
         plan_codex_stack_catalog(
             CodexStackRoute::ThirdParty(CodexCatalogRow {
+                model_api_formats: None,
                 settings: &route,
                 config_text: "",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -3199,6 +3270,7 @@ fn stacked_gpt_rows_mirror_under_their_prefixed_id() {
                 key: "relay",
                 provider_name: "Relay",
                 row: CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &member,
                     config_text: "",
                     profile: CodexCatalogToolProfile::ProxyChat,
@@ -3237,6 +3309,7 @@ fn stacked_rows_without_catalog_follow_codex_responses_lite_default() {
             key,
             provider_name: key,
             row: CodexCatalogRow {
+                model_api_formats: None,
                 settings,
                 config_text: "model = \"gpt-6-sol\"\n",
                 profile,
@@ -3244,6 +3317,7 @@ fn stacked_rows_without_catalog_follow_codex_responses_lite_default() {
         };
         plan_codex_stack_catalog(
             CodexStackRoute::ThirdParty(CodexCatalogRow {
+                model_api_formats: None,
                 settings: &bare,
                 config_text: "model = \"gpt-6-sol\"\n",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -3516,6 +3590,7 @@ fn official_rows_stay_native_and_stacked_rows_follow() {
             key: "ds",
             provider_name: "DS",
             row: CodexCatalogRow {
+                model_api_formats: None,
                 settings: &stacked_settings,
                 config_text: "model = \"deepseek-v4-pro\"\n",
                 profile: CodexCatalogToolProfile::NativeResponses,
@@ -3591,6 +3666,7 @@ fn classic_subagents_stamp_every_stacked_catalog_row() {
                 key: "ds",
                 provider_name: "DS",
                 row: CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &stacked_settings,
                     config_text: "model = \"deepseek-v4-pro\"\n",
                     profile: CodexCatalogToolProfile::NativeResponses,
@@ -3651,6 +3727,7 @@ fn third_party_route_rows_share_the_stack_comp_hash() {
     let stacked_settings = json!({});
     let stacked = plan_codex_stack_catalog(
         CodexStackRoute::ThirdParty(CodexCatalogRow {
+            model_api_formats: None,
             settings: &route_settings,
             config_text: route_text,
             profile,
@@ -3659,6 +3736,7 @@ fn third_party_route_rows_share_the_stack_comp_hash() {
             key: "ds",
             provider_name: "DS",
             row: CodexCatalogRow {
+                model_api_formats: None,
                 settings: &stacked_settings,
                 config_text: route_text,
                 profile,
@@ -3686,6 +3764,7 @@ fn stack_rows_share_history_only_within_one_tool_protocol() {
     let ds_text = "model = \"deepseek-v4-pro\"\n";
     let profile = CodexCatalogToolProfile::NativeResponses;
     let row = |settings, config_text| CodexCatalogRow {
+        model_api_formats: None,
         settings,
         config_text,
         profile,
@@ -3744,6 +3823,7 @@ fn stacked_rows_keep_their_own_tool_profile_and_never_use_responses_lite() {
     let stacked_text = "model = \"claude-opus-5\"\nmodel_context_window = 400000\n";
     let catalog = plan_codex_stack_catalog(
         CodexStackRoute::ThirdParty(CodexCatalogRow {
+            model_api_formats: None,
             settings: &route_settings,
             config_text: route_text,
             profile: CodexCatalogToolProfile::NativeResponses,
@@ -3752,6 +3832,7 @@ fn stacked_rows_keep_their_own_tool_profile_and_never_use_responses_lite() {
             key: "anth",
             provider_name: "Anth",
             row: CodexCatalogRow {
+                model_api_formats: None,
                 settings: &stacked_settings,
                 config_text: stacked_text,
                 profile: CodexCatalogToolProfile::Anthropic,

@@ -9267,6 +9267,15 @@ impl ProviderService {
     }
 
     fn validate_provider_settings(app_type: &AppType, provider: &Provider) -> Result<(), AppError> {
+        if matches!(app_type, AppType::Claude | AppType::Codex)
+            && crate::proxy::providers::model_api_format::full_url_conflict(provider)
+        {
+            return Err(AppError::localized(
+                "provider.modelApiFormats.fullUrlConflict",
+                "模型级 API 协议不能与完整端点 URL 同时使用，请改用 Base URL",
+                "Model API format overrides cannot be combined with a full endpoint URL; use a base URL",
+            ));
+        }
         if let Some(raw) = provider
             .meta
             .as_ref()

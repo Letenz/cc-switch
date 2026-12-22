@@ -192,6 +192,20 @@ export function supportsOfficialProxyTakeover(
  * - claude / codex / grokbuild 的托管 OAuth 同样恒需路由；非 OAuth 则按
  *   各自原生格式及完整 URL 模式判断是否需要本地处理。
  */
+export function hasModelApiFormatOverrides(provider: Provider): boolean {
+  return (
+    provider.meta?.autoModelApiFormat === true ||
+    Object.values(provider.meta?.modelApiFormats ?? {}).some((format) =>
+      [
+        "anthropic",
+        "openai_chat",
+        "openai_responses",
+        "gemini_native",
+      ].includes(format),
+    )
+  );
+}
+
 export function providerNeedsRouting(
   appId: AppId,
   provider: Provider,
@@ -211,6 +225,7 @@ export function providerNeedsRouting(
 
   // 托管 OAuth：凭据由代理注入，与 apiFormat 无关，必须接管。
   if (isManagedOAuth) return true;
+  if (hasModelApiFormatOverrides(provider)) return true;
 
   if (appId === "claude") {
     const fmt = provider.meta?.apiFormat;

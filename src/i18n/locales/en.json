@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Unlimited Gemini 429 retries",
+    "unlimitedRetryHelp": "For automation tasks: retry Google Gemini upstream 429 responses every 2 seconds without a limit, until success or request cancellation. This setting applies to new requests.",
+    "autoLabel": "Select protocol by model name",
+    "autoHelp": "Explicit model formats take priority. gemini* → Google Gemini Native; gpt* → Responses; all others → streaming Chat Completions. When disabled, unconfigured models inherit the provider default.",
+    "geminiRetryHelp": "Google Gemini upstream 429 responses are retried every 2 seconds, up to 5 retries.",
+    "title": "Per-model API formats",
+    "addModel": "Add model",
+    "help": "Requires local routing or Stack mode. Use final upstream model IDs; unconfigured models inherit the provider default. Removing an override restores inheritance.",
+    "fullUrlConflict": "Use a base URL to configure model API formats. Full endpoint URLs cannot select different protocol paths.",
+    "modelId": "Model ID",
+    "modelLabel": "Model {{index}} ID",
+    "formatLabel": "Model {{index}} API format",
+    "inherit": "Inherit: {{format}}",
+    "removeModel": "Remove model {{index}}",
+    "modelRequired": "Enter a model ID for each row.",
+    "duplicateModel": "Each model ID must be unique (the [1M] marker is ignored)."
+  },
   "app": {
     "title": "CC Switch",
     "description": "All-in-One Assistant for Claude Code, Codex & Gemini CLI"

@@ -116,6 +116,60 @@ async function save(onSubmit: ReturnType<typeof vi.fn>) {
 }
 
 describe("ProviderForm Stack layout (Claude Code)", () => {
+  it("Gemini 无限重试设置按供应商保存，关闭后恢复默认", async () => {
+    const onSubmit = vi.fn();
+    renderForm("codex", onSubmit, { meta: { apiFormat: "openai_responses" } });
+    fireEvent.click(
+      screen.getByRole("switch", {
+        name: "modelApiFormats.unlimitedRetryLabel",
+      }),
+    );
+    const saved = await save(onSubmit);
+    expect(saved.values.meta?.gemini429UnlimitedRetries).toBe(true);
+    fireEvent.click(
+      screen.getByRole("switch", {
+        name: "modelApiFormats.unlimitedRetryLabel",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(
+      onSubmit.mock.calls[1][0].meta.gemini429UnlimitedRetries,
+    ).toBeUndefined();
+  });
+  it("自动选择开关可保存，并保留原有供应商默认协议", async () => {
+    const onSubmit = vi.fn();
+    renderForm("codex", onSubmit, { meta: { apiFormat: "openai_responses" } });
+    fireEvent.click(
+      screen.getByRole("switch", { name: "modelApiFormats.autoLabel" }),
+    );
+    const saved = await save(onSubmit);
+    expect(saved.values.meta?.autoModelApiFormat).toBe(true);
+    expect(saved.values.meta?.apiFormat).toBe("openai_responses");
+  });
+  it.each(["claude", "codex"] as const)(
+    "%s 保存同一张卡的模型协议并在删除覆盖后恢复继承",
+    async (appId) => {
+      const onSubmit = vi.fn();
+      renderForm(appId, onSubmit, {
+        meta: {
+          apiFormat: "openai_responses",
+          modelApiFormats: { "m-a": "openai_chat" },
+        },
+      });
+      const first = await save(onSubmit);
+      expect(first.values.meta?.modelApiFormats).toEqual({
+        "m-a": "openai_chat",
+      });
+      expect(first.values.meta?.apiFormat).toBe("openai_responses");
+      fireEvent.click(
+        screen.getByRole("button", { name: "modelApiFormats.removeModel" }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "save-provider" }));
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+      expect(onSubmit.mock.calls[1][0].meta.modelApiFormats).toBeUndefined();
+    },
+  );
   beforeEach(() => {
     settingsState.enableStackMode = true;
   });

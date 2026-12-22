@@ -216,6 +216,12 @@ export interface ProviderMeta {
     | "openai_responses"
     | "gemini_native";
   // Managed Codex Copilot uses this instead of apiFormat. Missing/unknown means auto.
+  // Local routing / Stack only; keys are final upstream model IDs.
+  modelApiFormats?: Record<string, string>;
+  // Infer Gemini / GPT protocols by prefix; other models use streaming Chat.
+  autoModelApiFormat?: boolean;
+  // Keep retrying Gemini 429 responses every two seconds until success/cancellation.
+  gemini429UnlimitedRetries?: boolean;
   // Keep the raw string so selections from newer versions survive an edit/save.
   codexCopilotApiFormat?: string;
   // 通用认证绑定
@@ -262,6 +268,12 @@ export interface ProviderMeta {
 }
 
 // Stack 模式下 Claude Code 供应商发布的一个模型
+export type ModelApiFormat =
+  | "anthropic"
+  | "openai_chat"
+  | "openai_responses"
+  | "gemini_native";
+
 export interface ClaudeStackModel {
   // 发往上游的模型名（不带 1M 标记）
   model: string;

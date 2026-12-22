@@ -224,6 +224,138 @@
       }
     },
     {
+      "name": "automatic_model_api_format",
+      "provider": {
+        "id": "p1",
+        "name": "P1",
+        "settingsConfig": {},
+        "meta": {
+          "autoModelApiFormat": true
+        }
+      },
+      "needsRouting": {
+        "claude": true,
+        "claude-desktop": false,
+        "codex": true,
+        "gemini": false,
+        "grokbuild": true,
+        "opencode": false,
+        "openclaw": false,
+        "hermes": false,
+        "pi": false,
+        "mcode": false,
+        "kimi": false,
+        "dsh": false,
+        "agy": false,
+        "omp": false,
+        "copilot": false,
+        "workbuddy": false,
+        "codebuddy": false,
+        "zcode": false,
+        "qoder": false
+      }
+    },
+    {
+      "name": "model_api_formats",
+      "provider": {
+        "id": "p1",
+        "name": "P1",
+        "settingsConfig": {},
+        "meta": {
+          "modelApiFormats": {
+            "model": "anthropic"
+          }
+        }
+      },
+      "needsRouting": {
+        "claude": true,
+        "claude-desktop": false,
+        "codex": true,
+        "gemini": false,
+        "grokbuild": true,
+        "opencode": false,
+        "openclaw": false,
+        "hermes": false,
+        "pi": false,
+        "mcode": false,
+        "kimi": false,
+        "dsh": false,
+        "agy": false,
+        "omp": false,
+        "copilot": false,
+        "workbuddy": false,
+        "codebuddy": false,
+        "zcode": false,
+        "qoder": false
+      }
+    },
+    {
+      "name": "empty_model_api_formats",
+      "provider": {
+        "id": "p1",
+        "name": "P1",
+        "settingsConfig": {},
+        "meta": {
+          "modelApiFormats": {}
+        }
+      },
+      "needsRouting": {
+        "claude": false,
+        "claude-desktop": false,
+        "codex": false,
+        "gemini": false,
+        "grokbuild": false,
+        "opencode": false,
+        "openclaw": false,
+        "hermes": false,
+        "pi": false,
+        "mcode": false,
+        "kimi": false,
+        "dsh": false,
+        "agy": false,
+        "omp": false,
+        "copilot": false,
+        "workbuddy": false,
+        "codebuddy": false,
+        "zcode": false,
+        "qoder": false
+      }
+    },
+    {
+      "name": "unknown_model_api_formats",
+      "provider": {
+        "id": "p1",
+        "name": "P1",
+        "settingsConfig": {},
+        "meta": {
+          "modelApiFormats": {
+            "model": "future_protocol"
+          }
+        }
+      },
+      "needsRouting": {
+        "claude": false,
+        "claude-desktop": false,
+        "codex": false,
+        "gemini": false,
+        "grokbuild": false,
+        "opencode": false,
+        "openclaw": false,
+        "hermes": false,
+        "pi": false,
+        "mcode": false,
+        "kimi": false,
+        "dsh": false,
+        "agy": false,
+        "omp": false,
+        "copilot": false,
+        "workbuddy": false,
+        "codebuddy": false,
+        "zcode": false,
+        "qoder": false
+      }
+    },
+    {
       "name": "copilot",
       "provider": {
         "id": "p1",

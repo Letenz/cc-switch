@@ -95,6 +95,7 @@ fn stack_keeps_third_party_overrides_and_native_official_levels() {
                 }
             } else {
                 CodexStackRoute::ThirdParty(CodexCatalogRow {
+                    model_api_formats: None,
                     settings: &settings,
                     config_text: "",
                     profile: CodexCatalogToolProfile::NativeResponses,
@@ -106,6 +107,7 @@ fn stack_keeps_third_party_overrides_and_native_official_levels() {
                     key: "relay",
                     provider_name: "Relay",
                     row: CodexCatalogRow {
+                        model_api_formats: None,
                         settings: &settings,
                         config_text: "",
                         profile: CodexCatalogToolProfile::NativeResponses,

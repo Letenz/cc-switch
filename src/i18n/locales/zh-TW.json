@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Gemini 429 無限重試",
+    "unlimitedRetryHelp": "為自動化任務持續重試：Google Gemini 上游回傳 429 時，每隔 2 秒重試，不限制次數，直到成功或請求取消。此設定套用於新請求。",
+    "autoLabel": "依模型名稱自動選擇協定",
+    "autoHelp": "手動模型協定優先。gemini 開頭 → Google Gemini 原生協定；gpt 開頭 → Responses；其餘 → 串流 Chat Completions。關閉後，未設定的模型繼承供應商預設協定。",
+    "geminiRetryHelp": "Google Gemini 上游回傳 429 時，每隔 2 秒重試一次，最多重試 5 次。",
+    "title": "模型層級 API 協定",
+    "addModel": "新增模型",
+    "help": "僅在本機路由或聚合模式下生效。填寫最終上游模型 ID；未設定的模型繼承供應商預設協定，刪除覆寫後恢復繼承。",
+    "fullUrlConflict": "設定模型層級協定時請使用 Base URL。完整端點 URL 無法依協定選擇不同路徑。",
+    "modelId": "模型 ID",
+    "modelLabel": "第 {{index}} 個模型 ID",
+    "formatLabel": "第 {{index}} 個模型 API 協定",
+    "inherit": "繼承：{{format}}",
+    "removeModel": "刪除第 {{index}} 個模型",
+    "modelRequired": "請為每一列填寫模型 ID。",
+    "duplicateModel": "模型 ID 不可重複（忽略 [1M] 標記）。"
+  },
   "app": {
     "title": "CC Switch",
     "description": "Claude Code / Codex / Gemini CLI 全方位輔助工具"

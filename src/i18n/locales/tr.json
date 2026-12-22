@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Sınırsız Gemini 429 yeniden denemesi",
+    "unlimitedRetryHelp": "Otomasyon görevleri için: Google Gemini üst sunucusunun 429 yanıtlarını başarı veya istek iptaline kadar sınırsız olarak 2 saniyede bir yeniden deneyin. Yeni isteklere uygulanır.",
+    "autoLabel": "Model adına göre protokol seç",
+    "autoHelp": "Açık model biçimleri önceliklidir. gemini* → Google Gemini Native; gpt* → Responses; diğerleri → akışlı Chat Completions. Devre dışıyken yapılandırılmamış modeller sağlayıcı varsayılanını devralır.",
+    "geminiRetryHelp": "Google Gemini üst sunucusunun 429 yanıtları 2 saniyede bir, en fazla 5 kez yeniden denenir.",
+    "title": "Model başına API biçimleri",
+    "addModel": "Model ekle",
+    "help": "Yerel yönlendirme veya Stack modu gerektirir. Son üst sunucu model kimliklerini kullanın. Yapılandırılmamış modeller sağlayıcı varsayılanını devralır; geçersiz kılma kaldırılınca devralma geri yüklenir.",
+    "fullUrlConflict": "Model API biçimleri için bir temel URL kullanın. Tam uç nokta URL'leri farklı protokol yollarını seçemez.",
+    "modelId": "Model kimliği",
+    "modelLabel": "Model {{index}} kimliği",
+    "formatLabel": "Model {{index}} API biçimi",
+    "inherit": "Devral: {{format}}",
+    "removeModel": "Model {{index}} kaldır",
+    "modelRequired": "Her satır için bir model kimliği girin.",
+    "duplicateModel": "Her model kimliği benzersiz olmalıdır ([1M] işareti yok sayılır)."
+  },
   "app": {
     "title": "CC Switch",
     "description": "Claude Code, Codex ve Gemini CLI için Hepsi Bir Arada Asistan"

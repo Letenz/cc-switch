@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Unbegrenzte Gemini-429-Wiederholungen",
+    "unlimitedRetryHelp": "Für Automatisierungsaufgaben: Google-Gemini-Antworten mit Status 429 alle 2 Sekunden ohne Limit erneut versuchen, bis der Aufruf erfolgreich ist oder abgebrochen wird. Gilt für neue Anfragen.",
+    "autoLabel": "Protokoll nach Modellnamen wählen",
+    "autoHelp": "Explizite Modellformate haben Vorrang. gemini* → Google Gemini Native; gpt* → Responses; alle anderen → Chat Completions mit Streaming. Wenn deaktiviert, erben unkonfigurierte Modelle den Anbieterstandard.",
+    "geminiRetryHelp": "Google-Gemini-Antworten mit Status 429 werden alle 2 Sekunden erneut versucht, bis zu 5 Mal.",
+    "title": "API-Formate pro Modell",
+    "addModel": "Modell hinzufügen",
+    "help": "Erfordert lokales Routing oder den Stack-Modus. Verwenden Sie die endgültigen Upstream-Modell-IDs. Modelle ohne Überschreibung erben den Anbieterstandard; das Entfernen stellt die Vererbung wieder her.",
+    "fullUrlConflict": "Verwenden Sie eine Basis-URL für API-Formate pro Modell. Vollständige Endpunkt-URLs können keine unterschiedlichen Protokollpfade auswählen.",
+    "modelId": "Modell-ID",
+    "modelLabel": "ID für Modell {{index}}",
+    "formatLabel": "API-Format für Modell {{index}}",
+    "inherit": "Erben: {{format}}",
+    "removeModel": "Modell {{index}} entfernen",
+    "modelRequired": "Geben Sie für jede Zeile eine Modell-ID ein.",
+    "duplicateModel": "Jede Modell-ID muss eindeutig sein (die Markierung [1M] wird ignoriert)."
+  },
   "app": {
     "title": "CC Switch",
     "description": "Der All-in-One-Assistent für Claude Code, Codex & Gemini CLI"

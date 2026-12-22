@@ -1529,7 +1529,7 @@ impl RequestForwarder {
 
         // 卡片选了上游流式模式（#10139、#8884）：在任何协议转换之前改 `stream`
         // （Gemini CLI 改端点），成功响应在下方还原成客户端要的形态。
-        let stream_mode = UpstreamStreamMode::for_provider(provider)
+        let mut stream_mode = UpstreamStreamMode::for_provider(provider)
             .filter(|_| upstream_stream_mode::is_conversation_endpoint(app_type, endpoint));
         let client_streaming = upstream_stream_mode::client_wants_streaming(endpoint, &body);
         let mut body = body;
@@ -1544,6 +1544,11 @@ impl RequestForwarder {
         };
 
         // 使用适配器提取 base_url
+        if super::providers::model_api_format::full_url_conflict(provider) {
+            return Err(ProxyError::InvalidRequest(
+                "Model API format overrides cannot be combined with a full endpoint URL".into(),
+            ));
+        }
         let mut base_url = adapter.extract_base_url(provider)?;
 
         let is_full_url = provider
@@ -1706,6 +1711,54 @@ impl RequestForwarder {
         // the optional Responses -> Chat/Anthropic bridge.
         if matches!(app_type, AppType::GrokBuild) {
             super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
+        }
+
+        // Resolve ordinary gateways only after aliases, Stack IDs and failover
+        // mapping have selected the actual upstream model. Keep the effective
+        // provider local to this attempt so auth, conversion and response context
+        // all agree without mutating the persisted default or other requests.
+        if matches!(app_type, AppType::Codex | AppType::GrokBuild)
+            && !self.keeps_resolved_model()
+            && super::providers::model_api_format::has_overrides(provider)
+        {
+            super::providers::apply_codex_upstream_model(provider, &mut mapped_body);
+        }
+        if stream_mode.is_none()
+            && upstream_stream_mode::is_conversation_endpoint(app_type, endpoint)
+            && mapped_body
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|model| {
+                    super::providers::model_api_format::automatic_streaming_chat(provider, model)
+                })
+        {
+            stream_mode = Some(UpstreamStreamMode::Stream);
+            mapped_body["stream"] = Value::Bool(true);
+        }
+        let request_provider = if matches!(
+            app_type,
+            AppType::Claude | AppType::ClaudeDesktop | AppType::Codex | AppType::GrokBuild
+        ) {
+            super::providers::model_api_format::request_provider(
+                provider,
+                mapped_body.get("model").and_then(Value::as_str),
+            )
+        } else {
+            None
+        };
+        let provider = request_provider.as_ref().unwrap_or(provider);
+        if request_provider.is_some() {
+            codex_responses_to_chat = matches!(app_type, AppType::Codex | AppType::GrokBuild)
+                && super::providers::should_convert_codex_responses_to_chat(provider, endpoint);
+            codex_responses_to_anthropic = matches!(app_type, AppType::Codex | AppType::GrokBuild)
+                && super::providers::should_convert_codex_responses_to_anthropic(
+                    provider, endpoint,
+                );
+            codex_responses_to_gemini_native =
+                matches!(app_type, AppType::Codex | AppType::GrokBuild)
+                    && super::providers::should_convert_codex_responses_to_gemini_native(
+                        provider, endpoint,
+                    );
         }
 
         // Classify before tool-result rewrites and before spending an Auto lookup on warmup.
@@ -2731,6 +2784,11 @@ impl RequestForwarder {
             is_copilot,
         );
 
+        let gemini_rate_limit_retry = codex_responses_to_gemini_native
+            || resolved_claude_api_format.as_deref() == Some("gemini_native")
+            || matches!(app_type, AppType::Gemini);
+        let gemini_retry_request =
+            gemini_rate_limit_retry.then(|| (ordered_headers.clone(), body_bytes.clone()));
         let mut response = self
             .send_upstream(
                 &url,
@@ -2744,6 +2802,42 @@ impl RequestForwarder {
                 auto_deadline,
             )
             .await?;
+
+        if let Some((retry_headers, retry_body)) = gemini_retry_request {
+            let unlimited = provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.gemini_429_unlimited_retries)
+                == Some(true);
+            let mut retry = 0_u64;
+            while response.status() == http::StatusCode::TOO_MANY_REQUESTS
+                && (unlimited || retry < 5)
+            {
+                retry = retry.saturating_add(1);
+                // Drop the rejected response before retrying the exact same
+                // request. Cancelling the request also cancels this delay.
+                drop(response);
+                if unlimited {
+                    log::warn!("[{tag}] Gemini returned 429; unlimited retry {retry} in 2 seconds");
+                } else {
+                    log::warn!("[{tag}] Gemini returned 429; retry {retry}/5 in 2 seconds");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                response = self
+                    .send_upstream(
+                        &url,
+                        &target_for_log,
+                        method,
+                        retry_headers.clone(),
+                        extensions,
+                        retry_body.clone(),
+                        request_is_streaming,
+                        preserve_exact_header_case,
+                        auto_deadline,
+                    )
+                    .await?;
+            }
+        }
 
         // Official responses (errors included) carry the account's usage headers;
         // they feed the next request's quota check without an extra lookup.

@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Gemini 429 무제한 재시도",
+    "unlimitedRetryHelp": "자동화 작업용: Google Gemini 업스트림의 429 응답을 성공 또는 요청 취소까지 제한 없이 2초마다 재시도합니다. 새 요청에 적용됩니다.",
+    "autoLabel": "모델 이름으로 프로토콜 선택",
+    "autoHelp": "명시적 모델 형식이 우선합니다. gemini* → Google Gemini Native, gpt* → Responses, 나머지 → 스트리밍 Chat Completions. 비활성화하면 미설정 모델은 공급자 기본 형식을 상속합니다.",
+    "geminiRetryHelp": "Google Gemini 업스트림의 429 응답은 2초마다 최대 5회 재시도합니다.",
+    "title": "모델별 API 형식",
+    "addModel": "모델 추가",
+    "help": "로컬 라우팅 또는 Stack 모드가 필요합니다. 최종 업스트림 모델 ID를 입력하세요. 미설정 모델은 공급자 기본 형식을 상속하며, 재정의를 삭제하면 상속으로 돌아갑니다.",
+    "fullUrlConflict": "모델별 API 형식에는 Base URL을 사용하세요. 전체 엔드포인트 URL은 프로토콜별로 다른 경로를 선택할 수 없습니다.",
+    "modelId": "모델 ID",
+    "modelLabel": "모델 {{index}} ID",
+    "formatLabel": "모델 {{index}} API 형식",
+    "inherit": "상속: {{format}}",
+    "removeModel": "모델 {{index}} 삭제",
+    "modelRequired": "각 행에 모델 ID를 입력하세요.",
+    "duplicateModel": "모델 ID는 중복될 수 없습니다([1M] 표시는 무시됩니다)."
+  },
   "app": {
     "title": "CC Switch",
     "description": "Claude Code / Codex / Gemini CLI용 종합 지원 도구"

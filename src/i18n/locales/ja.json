@@ -1,4 +1,22 @@
 {
+  "modelApiFormats": {
+    "unlimitedRetryLabel": "Gemini 429 の無制限再試行",
+    "unlimitedRetryHelp": "自動化タスク向け：Google Gemini の上流が 429 を返す場合、成功またはリクエストのキャンセルまで、回数制限なしで 2 秒ごとに再試行します。新しいリクエストに適用されます。",
+    "autoLabel": "モデル名からプロトコルを自動選択",
+    "autoHelp": "モデル別の明示設定が優先されます。gemini* → Google Gemini Native、gpt* → Responses、その他 → ストリーミング Chat Completions。無効時は未設定モデルがプロバイダーの既定形式を継承します。",
+    "geminiRetryHelp": "Google Gemini の上流が 429 を返した場合、2 秒ごとに最大 5 回再試行します。",
+    "title": "モデル別 API 形式",
+    "addModel": "モデルを追加",
+    "help": "ローカルルーティングまたは Stack モードが必要です。最終的な上流モデル ID を入力してください。未設定のモデルはプロバイダーの既定形式を継承し、上書きを削除すると継承に戻ります。",
+    "fullUrlConflict": "モデル別 API 形式には Base URL を使用してください。完全なエンドポイント URL ではプロトコルごとに異なるパスを選択できません。",
+    "modelId": "モデル ID",
+    "modelLabel": "モデル {{index}} の ID",
+    "formatLabel": "モデル {{index}} の API 形式",
+    "inherit": "継承：{{format}}",
+    "removeModel": "モデル {{index}} を削除",
+    "modelRequired": "各行にモデル ID を入力してください。",
+    "duplicateModel": "モデル ID は重複できません（[1M] マーカーは無視されます）。"
+  },
   "app": {
     "title": "CC Switch",
     "description": "Claude Code・Codex・Gemini CLI のためのオールインワンアシスタント"

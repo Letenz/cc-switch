@@ -800,6 +800,7 @@ pub(crate) fn plan(
                 &provider.settings_config,
                 &projection.catalog_input_text(),
                 crate::proxy::providers::resolve_codex_catalog_tool_profile(provider),
+                crate::proxy::providers::model_api_format::catalog_formats(provider).as_ref(),
             )?
             .catalog
         }
@@ -946,8 +947,11 @@ pub(crate) fn stack_subagent_choices(
             continue;
         };
         let config_text = projection.catalog_input_text();
+        let model_formats =
+            crate::proxy::providers::model_api_format::catalog_formats(&member.provider);
         let row = CodexCatalogRow {
             settings: &member.provider.settings_config,
+            model_api_formats: model_formats.as_ref(),
             config_text: &config_text,
             profile: crate::proxy::providers::resolve_codex_catalog_tool_profile(&member.provider),
         };
@@ -1058,6 +1062,7 @@ fn stack_catalog(
         return Ok(None);
     }
     let route_text = projection.catalog_input_text();
+    let route_model_formats = crate::proxy::providers::model_api_format::catalog_formats(route);
     let route_row = if is_official(route) {
         // 写了目录之后 Codex 只认文件里的模型：拿不到官方行时不能写出只有 Stack 模型的目录。
         match prepared.native.as_ref().and_then(NativeRows::rows) {
@@ -1075,6 +1080,7 @@ fn stack_catalog(
     } else {
         CodexStackRoute::ThirdParty(CodexCatalogRow {
             settings: &route.settings_config,
+            model_api_formats: route_model_formats.as_ref(),
             config_text: &route_text,
             profile: crate::proxy::providers::resolve_codex_catalog_tool_profile(route),
         })
@@ -1089,6 +1095,7 @@ fn stack_catalog(
                 member,
                 projection.catalog_input_text(),
                 crate::proxy::providers::resolve_codex_catalog_tool_profile(&member.provider),
+                crate::proxy::providers::model_api_format::catalog_formats(&member.provider),
             )),
             Err(error) => {
                 log::warn!(
@@ -1101,15 +1108,18 @@ fn stack_catalog(
         .collect();
     let members: Vec<CodexStackCatalogMember<'_>> = inputs
         .iter()
-        .map(|(member, config_text, profile)| CodexStackCatalogMember {
-            key: &member.key,
-            provider_name: &member.provider.name,
-            row: CodexCatalogRow {
-                settings: &member.provider.settings_config,
-                config_text,
-                profile: *profile,
+        .map(
+            |(member, config_text, profile, model_formats)| CodexStackCatalogMember {
+                key: &member.key,
+                provider_name: &member.provider.name,
+                row: CodexCatalogRow {
+                    settings: &member.provider.settings_config,
+                    model_api_formats: model_formats.as_ref(),
+                    config_text,
+                    profile: *profile,
+                },
             },
-        })
+        )
         .collect();
     plan_codex_stack_catalog(
         route_row,
@@ -1489,6 +1499,7 @@ pub(crate) fn refresh_catalog(db: &Database, provider: &Provider) -> Result<bool
         &provider.settings_config,
         &projection.catalog_input_text(),
         crate::proxy::providers::resolve_codex_catalog_tool_profile(provider),
+        crate::proxy::providers::model_api_format::catalog_formats(provider).as_ref(),
     )?
     .catalog
     else {

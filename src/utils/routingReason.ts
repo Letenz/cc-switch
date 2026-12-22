@@ -8,7 +8,10 @@ import {
   isCodexChatWireApi,
   isCodexGeminiNativeWireApi,
 } from "@/utils/codexConfigUtils";
-import { providerNeedsRouting } from "@/utils/providerCapabilities";
+import {
+  hasModelApiFormatOverrides,
+  providerNeedsRouting,
+} from "@/utils/providerCapabilities";
 
 /**
  * 这家为什么需要路由（「需要路由」徽标的说明、直连切换时的提示、对话框 F 的正文都用它）。
@@ -67,6 +70,8 @@ export function getRoutingReason(
       proxyRequiredReason = t("notifications.proxyReasonManagedOAuth", {
         defaultValue: "使用托管 OAuth 登录（令牌由本地路由注入）",
       });
+    } else if (hasModelApiFormatOverrides(provider)) {
+      proxyRequiredReason = t("modelApiFormats.title");
     } else if (provider.meta?.apiFormat === "openai_chat" && app === "claude") {
       proxyRequiredReason = t("notifications.proxyReasonOpenAIChat", {
         defaultValue: "使用 OpenAI Chat 接口格式",
