@@ -277,7 +277,7 @@ pub(crate) fn plan(input: AuthInput<'_>) -> AuthPlan {
             (managed || residue || (!preserve && input.live.is_some())).then_some(None)
         }
         AuthTarget::ProxyThirdParty { restore_last } => {
-            let restored = (restore_last && !managed && native.is_none())
+            let restored = (restore_last && native.is_none())
                 .then(|| stash.last.clone())
                 .flatten()
                 .filter(|id| {
@@ -856,5 +856,44 @@ mod tests {
             stash,
         ));
         assert_eq!(attach.auth, Some(Some(fresh)));
+    }
+
+    #[test]
+    fn attaching_proxy_over_managed_login_restores_fresh_stashed_native_login() {
+        let managed = login("managed");
+        let fresh = with_access_exp(login("alice"), NOW + 3600);
+        let mut stash = ready();
+        stash.put(&fresh);
+
+        let attach = plan(AuthInput {
+            live_is_managed: true,
+            ..input(
+                Some(&managed),
+                AuthTarget::ProxyThirdParty { restore_last: true },
+                stash,
+            )
+        });
+        assert_eq!(attach.auth, Some(Some(fresh)));
+        assert!(attach.login_on_disk);
+        let after = attach
+            .stash
+            .expect("stash emptied after restoring native login");
+        assert!(after.logins.is_empty() && after.last.is_none());
+
+        // Expired stashed login is not restored, and the managed login is still cleared.
+        let stale = with_access_exp(login("bob"), NOW - 60);
+        let mut stale_stash = ready();
+        stale_stash.put(&stale);
+        let cleared = plan(AuthInput {
+            live_is_managed: true,
+            ..input(
+                Some(&managed),
+                AuthTarget::ProxyThirdParty { restore_last: true },
+                stale_stash,
+            )
+        });
+        assert_eq!(cleared.auth, Some(None));
+        assert!(!cleared.login_on_disk);
+        assert_eq!(cleared.stash, None);
     }
 }
