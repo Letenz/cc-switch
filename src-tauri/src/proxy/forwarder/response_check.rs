@@ -589,6 +589,77 @@ impl RequestForwarder {
     }
 }
 
+/// ChatGPT may serve an HTML denial with several KB of SVG before the message.
+/// Extract it before both the request log and the Codex error truncate the body.
+pub(super) async fn codex_official_forbidden(
+    response: ProxyResponse,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<ProxyError, ProxyError> {
+    let mut trace = String::new();
+    for name in ["x-request-id", "cf-ray"] {
+        if let Some(id) = response.headers().get(name).and_then(|v| v.to_str().ok()) {
+            if (1..=96).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                trace.push_str(&format!("; {name}: {id}"));
+            }
+        }
+    }
+    let mut error = upstream_error(response, deadline).await?;
+    if let ProxyError::UpstreamError {
+        body: Some(body), ..
+    } = &mut error
+    {
+        let page = body.trim_start_matches(['\u{feff}', ' ', '\r', '\n', '\t']);
+        if page.starts_with('<') {
+            let reason = official_denial_message(page);
+            *body = format!("ChatGPT returned an HTML access denial{trace}. {reason}");
+        }
+    }
+    Ok(error)
+}
+
+fn official_denial_message(page: &str) -> String {
+    use kuchikiki::traits::TendrilSink;
+    use std::sync::LazyLock;
+
+    // Keep diagnostics bounded and exclude the visitor details, links and
+    // JavaScript embedded by some gateways. Never fall back to the whole page.
+    static PRIVATE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)https?://\S+|\S+@\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|",
+            r"(?:[a-f0-9]{0,4}:){2,}[a-f0-9:]+|",
+            r"bearer\s+\S+|\b(?:sk-|sess-)\S+|[a-z0-9_-]{24,}"
+        ))
+        .unwrap()
+    });
+    let mut end = page.len().min(64 * 1024);
+    while !page.is_char_boundary(end) {
+        end -= 1;
+    }
+    let doc = kuchikiki::parse_html().one(&page[..end]).document_node;
+    let hidden = doc
+        .select("script, style, svg, .data, [hidden], noscript")
+        .unwrap();
+    for node in hidden.collect::<Vec<_>>() {
+        node.as_node().detach();
+    }
+    let text = |selector| {
+        let value = doc.select_first(selector).ok()?.text_contents();
+        let text = summarize_text_for_log(&PRIVATE.replace_all(&value, "[redacted]"), 300);
+        (!text.is_empty()).then_some(text)
+    };
+    match (text(".message"), text(".explanation")) {
+        (Some(message), Some(detail)) if message != detail => format!("{message} {detail}"),
+        (Some(message), _) | (_, Some(message)) => message,
+        _ => text("h1").or_else(|| text("title")).unwrap_or_else(|| {
+            "No readable reason was provided. Check ChatGPT access in a new Codex session.".into()
+        }),
+    }
+}
+
 /// The `UpstreamError` for a non-2xx response, with its (decoded, size-capped)
 /// body kept when it is UTF-8.
 pub(super) async fn upstream_error(

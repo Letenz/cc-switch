@@ -1078,11 +1078,19 @@ fn endpoint_with_query(uri: &axum::http::Uri, endpoint: &str) -> String {
 /// `serde_json::from_slice` 直接解析失败。这里在解析前解压，并剥掉已失真的实体头
 /// （content-encoding / content-length / transfer-encoding）——转发层会基于解压后的
 /// 明文 JSON 重新生成正确的头。
-fn decode_codex_request_body(
+pub(super) fn decode_codex_request_body(
     headers: &mut axum::http::HeaderMap,
+    extensions: &mut http::Extensions,
     body_bytes: Bytes,
 ) -> Result<Bytes, ProxyError> {
-    decode_codex_request_body_with_limit(headers, body_bytes, MAX_REQUEST_BODY_BYTES)
+    let encoding = get_content_encoding(headers);
+    let decoded =
+        decode_codex_request_body_with_limit(headers, body_bytes, MAX_REQUEST_BODY_BYTES)?;
+    // Keep this out of the headers: third-party requests still go out decoded.
+    if let Some(encoding) = encoding {
+        extensions.insert(super::forwarder::CodexRequestEncoding(encoding));
+    }
+    Ok(decoded)
 }
 
 fn decode_codex_request_body_with_limit(
@@ -1143,9 +1151,9 @@ pub async fn handle_chat_completions(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_codex_request_body(&mut headers, &mut extensions, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
     let stack = match resolve_stack_target(&state, &AppType::Codex, &mut body) {
@@ -1273,6 +1281,53 @@ impl ResponsesEndpoint {
     }
 }
 
+/// On a context-window downshift Codex can send the *previous* model for a
+/// pre-turn compaction. Inherit only the subscription route, not the new
+/// model's name or smaller window. The resolver checks the old model's access.
+async fn apply_subscription_compaction_target(
+    endpoint: ResponsesEndpoint,
+    headers: &http::HeaderMap,
+    body: &mut Value,
+) {
+    use super::providers::codex_compaction::{is_compaction_request, is_local_compaction_request};
+    use crate::mode::stack::{self, Decoded, CODEX_SUB_PREFIX};
+
+    let Some(model) = body.get("model").and_then(Value::as_str) else {
+        return;
+    };
+    if model.is_empty()
+        || model.starts_with(CODEX_SUB_PREFIX)
+        || !(endpoint == ResponsesEndpoint::Compact
+            || is_compaction_request(body)
+            || is_local_compaction_request(body))
+    {
+        return;
+    }
+    let Some(id) = ["thread-id", "session_id", "session-id", "x-session-id"]
+        .iter()
+        .find_map(|key| headers.get(*key))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok())
+    else {
+        return;
+    };
+    let selection = tokio::task::spawn_blocking(move || {
+        let dir = crate::codex_config::get_codex_config_dir();
+        let config = crate::codex_config::read_codex_config_text().ok()?;
+        crate::codex_state_db::thread_model(&dir, &config, &id.to_string())
+    })
+    .await;
+    if matches!(selection, Ok(Some(selected)) if selected.starts_with(CODEX_SUB_PREFIX)) {
+        let original_model = match stack::decode(&AppType::Codex, model) {
+            Decoded::Plain => model,
+            Decoded::Stack { model, .. } => model,
+            Decoded::Malformed | Decoded::Code(_) => return,
+        };
+        log::info!("[Codex] Routing compaction to the subscription with the original model");
+        body["model"] = Value::String(format!("{CODEX_SUB_PREFIX}{original_model}"));
+    }
+}
+
 async fn handle_responses_for_app(
     state: ProxyState,
     request: axum::extract::Request,
@@ -1285,11 +1340,14 @@ async fn handle_responses_for_app(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_codex_request_body(&mut headers, &mut extensions, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
+    if app_type == AppType::Codex {
+        apply_subscription_compaction_target(responses_endpoint, &headers, &mut body).await;
+    }
     let stack = match resolve_stack_target(&state, &app_type, &mut body) {
         Ok(stack) => stack,
         Err(rejected) => return Ok(*rejected),
@@ -1588,9 +1646,9 @@ async fn handle_codex_standalone_passthrough(
     let method = parts.method.clone();
     let uri = parts.uri;
     let mut headers = parts.headers;
-    let extensions = parts.extensions;
+    let mut extensions = parts.extensions;
     let body_bytes = read_request_body_limited(req_body, MAX_REQUEST_BODY_BYTES).await?;
-    let body_bytes = decode_codex_request_body(&mut headers, body_bytes)?;
+    let body_bytes = decode_codex_request_body(&mut headers, &mut extensions, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
 
@@ -2834,7 +2892,13 @@ fn build_codex_proxy_error_response(
 ) -> Result<axum::response::Response, ProxyError> {
     let status = axum::http::StatusCode::from_u16(map_proxy_error_to_status(error))
         .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-    let body = codex_proxy_error_json(&ctx.provider.name, &ctx.request_model, endpoint, error);
+    let body = codex_proxy_error_json(
+        &ctx.provider.name,
+        &ctx.request_model,
+        ctx.outbound_model.as_deref(),
+        endpoint,
+        error,
+    );
     let responses_endpoint = matches!(
         endpoint.split('?').next(),
         Some("/responses" | "/v1/responses")
@@ -2847,10 +2911,22 @@ fn build_codex_proxy_error_response(
     ) {
         return Ok(response);
     }
-    let body = serde_json::to_vec(&body).map_err(|e| {
-        log::error!("[Codex] 序列化代理错误体失败: {e}");
-        ProxyError::Internal(format!("Failed to serialize proxy error: {e}"))
-    })?;
+    // Native JSON errors already speak the client's protocol. Keep the original
+    // bytes and status. HTML denials still use the readable diagnostic above.
+    let body = match error {
+        ProxyError::UpstreamError {
+            body: Some(raw), ..
+        } if ctx.is_codex_subscription()
+            && raw.trim_start().starts_with('{')
+            && serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() =>
+        {
+            raw.as_bytes().to_vec()
+        }
+        _ => serde_json::to_vec(&body).map_err(|e| {
+            log::error!("[Codex] 序列化代理错误体失败: {e}");
+            ProxyError::Internal(format!("Failed to serialize proxy error: {e}"))
+        })?,
+    };
 
     axum::response::Response::builder()
         .status(status)
@@ -2906,6 +2982,7 @@ fn codex_context_window_sse_response(
 fn codex_proxy_error_json(
     provider_name: &str,
     request_model: &str,
+    outbound_model: Option<&str>,
     endpoint: &str,
     error: &ProxyError,
 ) -> Value {
@@ -2965,12 +3042,19 @@ fn codex_proxy_error_json(
             .map(ToString::to_string)
             .filter(|message| !message.trim().is_empty())
             .unwrap_or_else(|| get_error_message(error));
-        let status_fragment = upstream_status
-            .map(|status| format!("; upstream_status: HTTP {status}"))
-            .unwrap_or_default();
-        format!(
-            "CC Switch local proxy failed while handling Codex endpoint {endpoint}. Provider: {provider_name}; model: {request_model}{status_fragment}; cause: {cause}"
-        )
+        if upstream_status == Some(403) {
+            let model = outbound_model.unwrap_or(request_model);
+            format!(
+                "Upstream denied the Codex request (HTTP 403). Provider: {provider_name}; upstream model: {model}; endpoint: {endpoint}; cause: {cause}"
+            )
+        } else {
+            let status_fragment = upstream_status
+                .map(|status| format!("; upstream_status: HTTP {status}"))
+                .unwrap_or_default();
+            format!(
+                "CC Switch local proxy failed while handling Codex endpoint {endpoint}. Provider: {provider_name}; model: {request_model}{status_fragment}; cause: {cause}"
+            )
+        }
     };
 
     error_obj.insert(
@@ -3006,6 +3090,12 @@ fn codex_proxy_error_json(
         "model".to_string(),
         Value::String(request_model.to_string()),
     );
+    if let Some(model) = outbound_model.filter(|model| *model != request_model) {
+        error_obj.insert(
+            "upstream_model".to_string(),
+            Value::String(model.to_string()),
+        );
+    }
     // 仅用于 Codex 本地路由；不要复用到 query 可能携带凭证的端点。
     error_obj.insert("endpoint".to_string(), Value::String(endpoint.to_string()));
     if let Some(status) = upstream_status {
@@ -5593,7 +5683,7 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
     #[test]
     fn codex_proxy_forward_error_includes_context_and_cause() {
         let error = ProxyError::ForwardFailed("连接失败: dns lookup failed".to_string());
-        let body = codex_proxy_error_json("DeepSeek", "deepseek-chat", "/responses", &error);
+        let body = codex_proxy_error_json("DeepSeek", "deepseek-chat", None, "/responses", &error);
 
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("CC Switch local proxy failed"));
@@ -5615,13 +5705,37 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
                     .to_string(),
             ),
         };
-        let body = codex_proxy_error_json("MiniMax", "abab6.5s", "/responses", &error);
+        let body = codex_proxy_error_json("MiniMax", "abab6.5s", None, "/responses", &error);
 
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("upstream_status: HTTP 502"));
         assert!(message.contains("upstream gateway failed"));
         assert_eq!(body["error"]["code"], 2013);
         assert_eq!(body["error"]["upstream_status"], 502);
+    }
+
+    #[test]
+    fn codex_proxy_403_distinguishes_the_subscription_alias_from_the_upstream_model() {
+        let error = ProxyError::UpstreamError {
+            status: 403,
+            body: Some(r#"{"error":{"code":"access_denied","message":"Workspace policy"}}"#.into()),
+        };
+        let body = codex_proxy_error_json(
+            "OpenAI Official",
+            "ccs--sub/gpt-shared",
+            Some("gpt-shared"),
+            "/responses",
+            &error,
+        );
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("upstream model: gpt-shared"));
+        assert!(message.contains("Workspace policy"));
+        assert!(!message.contains("ccs--sub/"));
+        assert_eq!(body["error"]["model"], "ccs--sub/gpt-shared");
+        assert_eq!(body["error"]["upstream_model"], "gpt-shared");
+        assert_eq!(body["error"]["code"], "access_denied");
+        assert_eq!(body["error"]["upstream_status"], 403);
     }
 
     #[test]
@@ -5637,7 +5751,7 @@ data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\"}}\n
                     .to_string(),
             ),
         };
-        let body = codex_proxy_error_json("HCAI", "gpt-5.5", "/responses", &error);
+        let body = codex_proxy_error_json("HCAI", "gpt-5.5", None, "/responses", &error);
 
         let message = body["error"]["message"].as_str().unwrap();
         // 不再误导成「本地代理失败」
@@ -7170,6 +7284,71 @@ mod stack_tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn subscription_preserves_compressed_responses_and_native_json_errors() {
+        use crate::proxy::hyper_client::ProxyResponse;
+
+        let state = proxy_state();
+        state.config.write().await.enable_logging = false;
+        let mut provider = crate::provider::Provider::with_id(
+            crate::database::CODEX_OFFICIAL_PROVIDER_ID.into(),
+            "OpenAI Official".into(),
+            json!({"auth":{},"config":""}),
+            None,
+        );
+        provider.category = Some("official".into());
+        let ctx = RequestContext::new(
+            &state,
+            &json!({"model":"gpt-shared"}),
+            &http::HeaderMap::new(),
+            AppType::Codex,
+            "Codex",
+            "codex",
+            Some(crate::mode::stack::StackTarget {
+                provider,
+                upstream_model: "gpt-shared".into(),
+                original_model: "ccs--sub/gpt-shared".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        for (stream, mime, raw) in [
+            (
+                false,
+                "application/json",
+                r#"{ "model":"gpt-shared", "output":[] }"#,
+            ),
+            (
+                true,
+                "text/event-stream",
+                "data: {\"type\":\"response.completed\"}\n\n",
+            ),
+        ] {
+            let encoded = Bytes::from(zstd::stream::encode_all(raw.as_bytes(), 3).unwrap());
+            let mut headers = http::HeaderMap::new();
+            headers.insert("content-type", mime.parse().unwrap());
+            headers.insert("content-encoding", "zstd".parse().unwrap());
+            let upstream = ProxyResponse::buffered(StatusCode::OK, headers, encoded.clone());
+            let result =
+                process_response(upstream, &ctx, &state, &CODEX_PARSER_CONFIG, stream, None)
+                    .await
+                    .unwrap();
+            assert_eq!(result.headers()["content-encoding"], "zstd");
+            assert_eq!(
+                result.into_body().collect().await.unwrap().to_bytes(),
+                encoded
+            );
+        }
+        let raw = r#"{ "error":{"message":"Denied","code":"access_denied"}, "extra":1 }"#;
+        let error = ProxyError::UpstreamError {
+            status: 403,
+            body: Some(raw.into()),
+        };
+        let result = build_codex_proxy_error_response(&ctx, "/responses", &error, true).unwrap();
+        assert_eq!(result.status(), StatusCode::FORBIDDEN);
+        assert_eq!(result.into_body().collect().await.unwrap().to_bytes(), raw);
     }
 
     #[tokio::test]

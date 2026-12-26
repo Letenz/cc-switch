@@ -75,6 +75,74 @@ pub fn replace_image_blocks_with_marker(body: &mut Value) -> usize {
     replace_images_in_body(body)
 }
 
+/// Image count rejection is different from a text-only endpoint: retain as
+/// many recent images as the server allows. Do not infer limits from model IDs.
+pub(super) fn rejected_image_limit(error: &ProxyError) -> Option<usize> {
+    let ProxyError::UpstreamError {
+        status: 400,
+        body: Some(raw),
+    } = error
+    else {
+        return None;
+    };
+    if raw.len() > 64 * 1024 {
+        return None;
+    }
+    let message = extract_error_text(raw).to_ascii_lowercase();
+    let (_, tail) = message.split_once("exceeded maximum number of images (")?;
+    let (limit, _) = tail.split_once(") allowed in the request")?;
+    limit.parse::<usize>().ok().filter(|n| *n > 0)
+}
+
+/// Only visit native Responses image parts, not tool arguments, text that
+/// happens to contain JSON, or the user's saved conversation. The last user
+/// message of a regular turn must not silently lose attachments.
+pub(super) fn trim_excess_responses_images(body: &mut Value, limit: usize, compact: bool) -> usize {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let latest_user = if compact {
+        None
+    } else {
+        items.iter().rposition(|item| item["role"] == "user")
+    };
+    let mut tools = Vec::new();
+    let mut history = Vec::new();
+    let mut protected = 0;
+    for (index, item) in items.iter_mut().enumerate() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let tool = crate::proxy::providers::codex_chat_history::is_call_output_item_type(kind);
+        if kind == "input_image" {
+            history.push(item);
+            continue;
+        }
+        let key = if tool { "output" } else { "content" };
+        let Some(parts) = item.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if !is_image_block_type(part.get("type").and_then(Value::as_str)) {
+                continue;
+            }
+            if tool {
+                tools.push(part);
+            } else if latest_user == Some(index) {
+                protected += 1;
+            } else {
+                history.push(part);
+            }
+        }
+    }
+    if protected > limit {
+        return 0;
+    }
+    let excess = (tools.len() + history.len() + protected).saturating_sub(limit);
+    for image in tools.into_iter().chain(history).take(excess) {
+        replace_block_with_text_marker(image, "input_text", "[Earlier image omitted: image limit]");
+    }
+    excess
+}
+
 pub fn is_unsupported_image_error(error: &ProxyError) -> bool {
     let ProxyError::UpstreamError { status, body } = error else {
         return false;
@@ -599,6 +667,32 @@ mod tests {
     use super::*;
     use crate::provider::Provider;
     use serde_json::json;
+
+    #[test]
+    fn image_count_fallback_respects_current_message_and_explicit_limits() {
+        let mut body = json!({"input":[
+            {"role":"user","content":[{"type":"input_image","file_id":"old"}]},
+            {"role":"user","content":[{"type":"input_image","file_id":"one"},
+                {"type":"input_text","text":"compare"},{"type":"input_image","file_id":"two"}]}
+        ]});
+        let orig = body.clone();
+        assert_eq!(trim_excess_responses_images(&mut body, 3, false), 0);
+        assert_eq!(trim_excess_responses_images(&mut body, 1, false), 0);
+        assert_eq!(body, orig);
+        assert_eq!(trim_excess_responses_images(&mut body, 2, false), 1);
+        assert_eq!(body["input"][1], orig["input"][1]);
+        let error = |status, msg: &str| ProxyError::UpstreamError {
+            status,
+            body: Some(msg.into()),
+        };
+        let msg = "Exceeded maximum number of images (2) allowed in the request.";
+        assert_eq!(rejected_image_limit(&error(400, msg)), Some(2));
+        assert_eq!(rejected_image_limit(&error(403, msg)), None);
+        assert_eq!(
+            rejected_image_limit(&error(400, "Exceeded image size (50)")),
+            None
+        );
+    }
 
     fn provider(settings_config: Value) -> Provider {
         Provider {

@@ -8,7 +8,7 @@ use super::*;
 /// (Stack resolution); remember that resolved value for retries as well.
 pub struct ForwardBody {
     first: Option<Value>,
-    bytes: Bytes,
+    pub(super) bytes: Bytes,
     model: Option<Value>,
     #[cfg(test)]
     pub(super) replay_count: Arc<std::sync::atomic::AtomicUsize>,

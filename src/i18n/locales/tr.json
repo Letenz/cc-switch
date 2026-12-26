@@ -4744,7 +4744,7 @@
       "routeTo": "Şuraya yönlendir",
       "stackDefault": "Varsayılan sağlayıcı",
       "officialOption": "{{name}} (resmi)",
-      "stackOfficialNote": "Resmi bir abonelik kullanıyorsanız resmi hesabı varsayılan sağlayıcı olarak ayarlayın.",
+      "stackOfficialNote": "ChatGPT oturumu açıkken Codex'teki [sub] modelleri aboneliğinizi kullanır. Diğer modeller kendi üçüncü taraf sağlayıcılarına yönlendirilir.",
       "routeNoteFile": "{{file}}'deki adresi ve anahtarı yeniden yazar. Gerçek anahtar CC Switch’te kalır; diğer ayarlara dokunulmaz.",
       "routeNoteSwitch": "Sağlayıcıları daha sonra Yönlendirme sekmesinde değiştirmek, yapılandırma dosyasını yeniden yazmaz.",
       "agyRouteNoteSwitch": "Daha sonra aynı protokoldeki bir sağlayıcıya geçmek yapılandırma dosyasını yeniden yazmaz; sonraki istek yeni sağlayıcıya gider. Antigravity masaüstü uygulamasının yeni model listesini göstermesi için yeniden başlatılması gerekir.",

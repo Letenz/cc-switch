@@ -66,6 +66,29 @@ pub(crate) fn is_compaction_request(body: &Value) -> bool {
         .is_some_and(|items| items.iter().any(is_compaction_trigger))
 }
 
+/// Local compaction is a normal summary turn on `/responses`. It must not
+/// take the V2 response path which wraps the answer in an encrypted item.
+pub(crate) fn is_local_compaction_request(body: &Value) -> bool {
+    let Some(last) = body
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| items.last())
+    else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let text = match last.get("content") {
+        Some(Value::String(text)) => text.as_str(),
+        Some(Value::Array(parts)) if parts.len() == 1 && parts[0]["type"] == "input_text" => {
+            parts[0]["text"].as_str().unwrap_or_default()
+        }
+        _ => return false,
+    };
+    text.trim().lines().eq(COMPACT_PROMPT.trim().lines())
+}
+
 pub(crate) fn encode_compaction_summary(summary: &str) -> String {
     format!(
         "{CCSWITCH_COMPACTION_PREFIX}{}",

@@ -1963,6 +1963,77 @@ fn official_codex_failures_are_not_retryable() {
     }
 }
 
+#[tokio::test]
+async fn official_codex_403_extracts_the_denial_before_truncation() {
+    let page = format!(
+        r#"<!doctype html><html><head><style>.message {{ color: red }}</style></head>
+        <body><svg><path d="{}"/></svg>
+        <div class="message">Access &amp; network check <span hidden>private</span></div>
+        <div class="explanation">Contact <b>support</b> <script>private</script>
+        <span class="data">private</span> 192.0.2.12 user@example.org Bearer test-token</div>
+        <div class="data">private</div></body></html>"#,
+        "M0 0 ".repeat(1200)
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("cf-ray", "1234567890abcdef-XYZ".parse().unwrap());
+    headers.insert("x-request-id", "req_123".parse().unwrap());
+    headers.insert("set-cookie", "private".parse().unwrap());
+    headers.insert("content-encoding", "zstd".parse().unwrap());
+    let data = zstd::stream::encode_all(page.as_bytes(), 3).unwrap();
+    let response = ProxyResponse::buffered(StatusCode::FORBIDDEN, headers, data.into());
+    let error = codex_official_forbidden(response, None).await.unwrap();
+    let summary = crate::proxy::error_mapper::get_error_message(&error);
+    assert!(summary.contains("403"));
+    assert!(
+        summary.contains("Access & network check Contact support"),
+        "{summary}"
+    );
+    assert!(summary.contains("cf-ray: 1234567890abcdef-XYZ"));
+    assert!(summary.contains("x-request-id: req_123"));
+    for secret in [
+        "<",
+        "private",
+        "192.0.2.12",
+        "user@example.org",
+        "test-token",
+    ] {
+        assert!(!summary.contains(secret), "{summary}");
+    }
+    assert!(summary.len() < 512);
+}
+
+#[tokio::test]
+async fn official_codex_403_preserves_json_and_handles_incomplete_html() {
+    for (body, expected) in [
+        (
+            r#"{"error":{"message":"denied","code":"access_denied"}}"#,
+            None,
+        ),
+        ("Forbidden", None),
+        ("<html><body><svg><path d=\"", Some("No readable reason")),
+        ("<html><h1>Access denied</h1></html>", Some("Access denied")),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "unexpected private data".parse().unwrap());
+        let response = ProxyResponse::buffered(StatusCode::FORBIDDEN, headers, body.into());
+        let error = codex_official_forbidden(response, None).await.unwrap();
+        let ProxyError::UpstreamError {
+            status: 403,
+            body: Some(message),
+        } = error
+        else {
+            panic!("expected a 403");
+        };
+        if let Some(reason) = expected {
+            assert!(message.contains(reason), "{message}");
+            assert!(!message.contains("private"));
+            assert!(!message.contains('<'));
+        } else {
+            assert_eq!(message, body);
+        }
+    }
+}
+
 #[test]
 fn xai_oauth_token_auth_failures_are_not_retryable() {
     let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
@@ -4049,6 +4120,193 @@ mod codex_stack {
         }
     }
 
+    #[test]
+    fn subscription_cleans_foreign_history_without_rewriting_other_fields() {
+        let raw = br#"{ "input" : [
+            {"type":"reasoning","encrypted_content":"ccswitch-anthropic-thinking-v1:old"},
+            {"type":"message","id":"resp_bad","role":"assistant","content":"hi"},
+            {"type":"reasoning","id":"rs_1","encrypted_content":"gAAAA-official"}
+        ], "temperature" : 1.00, "mo\u0064el" : "ccs--sub/gpt-shared" }"#;
+        let mut body: Value = serde_json::from_slice(raw).unwrap();
+        body["model"] = json!("gpt-shared");
+        let result = forwarder(true)
+            .subscription_body(&mut body, Some(raw))
+            .unwrap();
+        let text = String::from_utf8(result).unwrap();
+        assert!(text.ends_with(r#"], "temperature" : 1.00, "mo\u0064el" : "gpt-shared" }"#));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["input"],
+            json!([
+                {"type":"message","role":"assistant","content":"hi"},
+                {"type":"reasoning","id":"rs_1","encrypted_content":"gAAAA-official"}
+            ])
+        );
+    }
+
+    #[test]
+    fn subscription_does_not_replay_raw_bytes_after_filtering() {
+        for (field, privacy) in [("_internal", false), ("instructions", true)] {
+            let mut body = json!({"model":"ccs--sub/gpt-shared","input":"hello"});
+            body[field] = json!("password: Hunter2xyz");
+            let raw = serde_json::to_vec(&body).unwrap();
+            body["model"] = json!("gpt-shared");
+            let fwd = forwarder(true).privacy_filter(PrivacyFilterConfig {
+                enabled: privacy,
+                filter_tool_results: false,
+            });
+            let result = fwd.subscription_body(&mut body, Some(&raw)).unwrap();
+            let text = String::from_utf8(result).unwrap();
+            assert!(!text.contains("Hunter2xyz"));
+            assert!(!text.contains("_internal"));
+            assert!(!text.contains("ccs--sub/"));
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn subscription_uses_official_responses_and_keeps_client_identity() {
+        use crate::proxy::providers::CodexAdapter;
+
+        // Check the real adapter's destination before sending to the mock instead.
+        struct LocalOfficial(String);
+        impl ProviderAdapter for LocalOfficial {
+            fn name(&self) -> &'static str {
+                CodexAdapter.name()
+            }
+            fn extract_base_url(&self, provider: &Provider) -> Result<String, ProxyError> {
+                CodexAdapter.extract_base_url(provider)
+            }
+            fn build_url(&self, base: &str, endpoint: &str) -> String {
+                let url = CodexAdapter.build_url(base, endpoint);
+                assert_eq!(url, "https://chatgpt.com/backend-api/codex/responses");
+                format!("{}/backend-api/codex/responses", self.0)
+            }
+            fn extract_auth(&self, provider: &Provider) -> Option<AuthInfo> {
+                CodexAdapter.extract_auth(provider)
+            }
+            fn get_auth_headers(
+                &self,
+                _: &AuthInfo,
+            ) -> Result<Vec<(http::HeaderName, HeaderValue)>, ProxyError> {
+                panic!("official requests must not use a provider key")
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/backend-api/codex/responses",
+            axum::routing::post(move |headers: HeaderMap, bytes: Bytes| async move {
+                tx.send((headers, bytes)).unwrap();
+                (
+                    [
+                        (http::header::CONTENT_TYPE, "text/event-stream"),
+                        ("x-request-id".parse().unwrap(), "req_test"),
+                    ],
+                    "data: {\"type\":\"response.completed\"}\n\n",
+                )
+            }),
+        );
+        let adapter = LocalOfficial(serve_upstream(app).await);
+        let mut provider = test_provider_with_type(None);
+        provider.id = crate::database::CODEX_OFFICIAL_PROVIDER_ID.into();
+        provider.category = Some("official".into());
+        provider.settings_config = json!({ "auth": {}, "config": "" });
+        let mut headers = chatgpt_headers();
+        headers.insert("connection", "x-local-only".parse().unwrap());
+        headers.insert("x-local-only", "omit".parse().unwrap());
+        headers.insert("x-api-key", "omit".parse().unwrap());
+        headers.insert("x-request-id", "client-request".parse().unwrap());
+        headers.insert("accept-encoding", "gzip, br".parse().unwrap());
+        // Seed a fresh reading so quota admission stays offline too.
+        let mut quota = HeaderMap::new();
+        quota.insert("x-codex-primary-used-percent", "1".parse().unwrap());
+        quota.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        crate::proxy::codex_quota_protection::observe_response(
+            codex_bearer_access_token(&headers).unwrap(),
+            &headers,
+            None,
+            &quota,
+        );
+        let fwd = forwarder(true);
+        for compressed in [false, true] {
+            let padding = "x".repeat(if compressed { 2 } else { 70_000 });
+            let raw = format!(
+                r#"{{ "stream":true, "instructions":"ccs--sub/gpt-shared {padding}",
+                "metadata":{{"model":"ccs--sub/gpt-shared"}}, "temperature":1.00,
+                "model" : "ccs--sub\/gpt-shared", "input" : "hello\u0021" }}"#
+            );
+            let expected = raw.replace(r#""ccs--sub\/gpt-shared""#, r#""gpt-shared""#);
+            let mut extensions = Extensions::new();
+            let mut incoming = headers.clone();
+            let mut bytes = Bytes::from(raw);
+            if compressed {
+                incoming.insert("content-encoding", "zstd".parse().unwrap());
+                bytes = zstd::stream::encode_all(bytes.as_ref(), 3).unwrap().into();
+            }
+            let decoded = crate::proxy::handlers::decode_codex_request_body(
+                &mut incoming,
+                &mut extensions,
+                bytes,
+            )
+            .unwrap();
+            let mut request: Value = serde_json::from_slice(&decoded).unwrap();
+            request["model"] = json!("gpt-shared");
+            let mut original = ForwardBody::from_parsed(request, decoded);
+            let attempt = Attempt {
+                app_type: &AppType::Codex,
+                method: &http::Method::POST,
+                provider: &provider,
+                endpoint: "/responses",
+                headers: &incoming,
+                extensions: &extensions,
+                adapter: &adapter,
+            };
+            let mut format = None;
+            let (response, _, model) = fwd
+                .forward(
+                    &attempt,
+                    original.next().unwrap(),
+                    Some(&original),
+                    &mut format,
+                )
+                .await
+                .unwrap();
+            assert_eq!(model.as_deref(), Some("gpt-shared"));
+            assert_eq!(format, Some(CodexUpstreamFormat::NativeResponses));
+            assert_eq!(response.headers()["x-request-id"], "req_test");
+            assert_eq!(
+                response.bytes_with_limit(1024).await.unwrap(),
+                "data: {\"type\":\"response.completed\"}\n\n"
+            );
+            let (sent, bytes) = rx.try_recv().unwrap();
+            assert!(rx.try_recv().is_err());
+            for key in [
+                "authorization",
+                "chatgpt-account-id",
+                "session_id",
+                "version",
+                "accept-encoding",
+                "x-request-id",
+            ] {
+                assert_eq!(sent[key], headers[key]);
+            }
+            for key in ["x-local-only", "connection", "x-api-key"] {
+                assert!(!sent.contains_key(key));
+            }
+            let plain = if compressed {
+                assert_eq!(sent["content-encoding"], "zstd");
+                zstd::stream::decode_all(bytes.as_ref()).unwrap()
+            } else {
+                assert!(!sent.contains_key("content-encoding"));
+                bytes.to_vec()
+            };
+            assert!(
+                plain == expected.as_bytes(),
+                "only the top-level model may change"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn native_responses_forwarder_preserves_call_less_receipt_content() {
         let upstream = upstream().await;
@@ -4712,6 +4970,51 @@ mod codex_stack {
                 .is_err()
         );
         assert_eq!(upstream.seen.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn codex_image_limit_after_history_repair_keeps_the_repair_and_recent_images() {
+        let upstream = scripted_upstream(vec![
+            (400, json!({"error":{"message":"unsupported input item type: compaction"}})),
+            (400, json!({"error":{"message":"Exceeded maximum number of images (50) allowed in the request."}})),
+            response_ok(),
+        ]).await;
+        let images = |n| {
+            (0..n)
+                .map(|i| json!({"type":"input_image","file_id":format!("image-{i}")}))
+                .collect::<Vec<_>>()
+        };
+        let mut request = body("listed", json!([]));
+        request["input"] = json!([
+            {"type":"compaction","encrypted_content":"gAAAA-foreign"},
+            {"type":"message","role":"user","content":images(40)},
+            {"type":"custom_tool_call_output","call_id":"call_1","output":images(15)},
+            crate::proxy::providers::codex_compaction::compaction_prompt_item()
+        ]);
+        forwarder(true)
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/responses",
+                wire_body(request),
+                chatgpt_headers(),
+                Extensions::new(),
+                &[provider(&upstream, "openai_responses")],
+            )
+            .await
+            .map_err(|e| e.error)
+            .unwrap();
+        let seen = upstream.seen.lock().await;
+        assert_eq!(seen.len(), 3);
+        let history = &seen[2].body["input"];
+        assert_eq!(seen[0].body["input"][0]["type"], "compaction");
+        assert_ne!(history[0]["type"], "compaction");
+        assert_eq!(history[1]["content"], json!(images(40)));
+        let output = history[2]["output"].as_array().unwrap();
+        assert!(output[..5].iter().all(|part| part["type"] == "input_text"));
+        assert_eq!(output[5..], images(15)[5..]);
+        assert_eq!(history[2]["call_id"], "call_1");
+        assert_eq!(history[3], seen[1].body["input"][3]);
     }
 
     /// Stack 模式下官方压缩过、再切到别家原生 Responses 模型：官方的压缩密文原样发出，
@@ -7251,7 +7554,7 @@ mod request_compression {
     /// 普通错误不重发，正文原样留给后面的错误处理。
     #[tokio::test]
     async fn ordinary_errors_are_returned_untouched() {
-        for status in [400, 401, 413, 429, 500] {
+        for status in [400, 401, 403, 413, 429, 500] {
             let error = json!({ "error": { "code": "nope", "message": "try again" } });
             let upstream = upstream(vec![(status, error.clone())]).await;
             let response = send(&forwarder(None), &upstream, body(100 * 1024)).await;

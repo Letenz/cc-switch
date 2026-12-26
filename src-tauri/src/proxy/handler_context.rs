@@ -88,6 +88,15 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
+    pub(super) fn is_codex_subscription(&self) -> bool {
+        self.is_stack
+            && self.app_type == AppType::Codex
+            && self
+                .request_model
+                .starts_with(crate::mode::stack::CODEX_SUB_PREFIX)
+            && super::providers::is_codex_official_provider(&self.provider)
+    }
+
     /// 创建请求上下文
     ///
     /// # Arguments

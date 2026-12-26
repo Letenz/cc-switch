@@ -44,7 +44,7 @@ use crate::live::project::codex::{
 use crate::mode::contract::CONTRACT_VERSION;
 use crate::mode::operation::{AppWrite, FileChange, OperationReport};
 use crate::mode::stack::Member;
-use crate::mode::state::{op, Contract, PendingTarget};
+use crate::mode::state::{op, CodexSubscription, Contract, PendingTarget};
 use crate::provider::Provider;
 use crate::proxy::providers::codex_oauth_auth::CodexLiveAuthSwitchGuard;
 use crate::proxy::providers::codex_oauth_auth::CodexOAuthManager;
@@ -150,7 +150,7 @@ pub(crate) struct Prepared {
     target_login: Option<(String, Value)>,
     /// 要切走的托管账号，和采纳 CLI 轮换后记下的盘上 refresh token。
     outgoing: Option<(String, CodexLiveAuthSwitchGuard)>,
-    /// 官方做路由、又发布了 Stack 模型时目录里的官方行（[`prepare_official_rows`]）。
+    /// 官方默认路由的原生行，或附加到第三方路由的订阅行。
     native: Option<NativeRows>,
     /// 钥匙串里 Codex 的登录，在拿锁之前读好（见 [`prepare_official_rows`]）：钥匙串不归
     /// 写锁管，`security` 还可能弹出授权对话框，不能让写锁等着用户点。锁里没有就当读不出。
@@ -206,7 +206,7 @@ pub(crate) fn prepare(
     })
 }
 
-/// 官方做路由、又发布了 Stack 模型时，按操作之后 Codex 会用的登录取官方模型行。可能联网，
+/// 按操作之后 Codex 会用的登录取官方模型行。可能联网，
 /// 所以和 [`prepare`] 一样在拿写锁之前做；登录是按未加锁读到的内容预测的，拿锁后在
 /// [`run_with_edits`] 里按真实输入再核对一次。
 ///
@@ -217,6 +217,7 @@ pub(crate) async fn prepare_official_rows(
     owner: &Owner<'_>,
     target: &Target<'_>,
     prepared: &mut Prepared,
+    op_name: &str,
 ) -> Result<(), AppError> {
     let Target::Proxy { route, stack, .. } = target else {
         return Ok(());
@@ -230,8 +231,18 @@ pub(crate) async fn prepare_official_rows(
     ) {
         prepared.keychain = Some(off_runtime(codex_official_models::keychain_login).await?);
     }
-    let login = predicted_official_login(db, owner, target, prepared)?;
-    let rows = off_runtime(move || codex_official_models::rows_for_switch(&login)).await?;
+    let login = predicted_official_login(db, owner, target, prepared, op_name)?;
+    let rows = if is_official(route) {
+        off_runtime(move || codex_official_models::rows_for_switch(&login)).await?
+    } else {
+        let Ok(login) = login else { return Ok(()) };
+        let Some(rows) =
+            off_runtime(move || codex_official_models::subscription_rows(&login)).await?
+        else {
+            return Ok(());
+        };
+        rows
+    };
     // 取官方行最多要 10 秒，这期间 Codex 可能在钥匙串里换了号。取完再读一次，拿锁后按
     // 这次读到的核对（见 `run_with_edits`），换了号就停下。
     if rows.identity().is_some() && prepared.keychain.is_some() {
@@ -250,9 +261,12 @@ pub(crate) async fn off_runtime<T: Send + 'static>(
         .map_err(|error| AppError::Message(format!("后台线程异常退出: {error}")))
 }
 
-/// 官方做路由、发布了 Stack 模型：目录里要写全官方模型。
+/// A third-party route can add subscription choices in either proxy mode.
 pub(crate) fn needs_official_rows(route: &Provider, stack: &[Member]) -> bool {
-    !stack.is_empty() && is_official(route)
+    if is_official(route) {
+        return !stack.is_empty();
+    }
+    !crate::settings::codex_proxy_without_official_login() && !route_owns_catalog(route)
 }
 
 /// 按未加锁读到的内容预测这次操作之后 Codex 会用的登录（能取官方列表的才是 `Ok`，否则带
@@ -263,8 +277,9 @@ pub(crate) fn predicted_official_login(
     owner: &Owner<'_>,
     target: &Target<'_>,
     prepared: &Prepared,
+    op_name: &str,
 ) -> Result<Result<OfficialLogin, OfficialSkip>, AppError> {
-    let (auth_plan, live) = predicted_auth(db, owner, target, prepared)?;
+    let (auth_plan, live) = predicted_auth(db, owner, target, prepared, op_name)?;
     let keychain = || {
         prepared
             .keychain
@@ -284,6 +299,7 @@ fn predicted_auth(
     owner: &Owner<'_>,
     target: &Target<'_>,
     prepared: &Prepared,
+    op_name: &str,
 ) -> Result<(AuthPlan, Option<Value>), AppError> {
     // 先按没有官方行算一遍，拿到这次对 auth.json 的去向（目录在第二遍才算）。
     let planned = plan(db, owner, target, prepared)?;
@@ -302,7 +318,7 @@ fn predicted_auth(
         live_is_managed: live_is_managed(prepared, live.as_ref()),
         third_party_keys: &planned.retired_keys,
         leaving_official: planned.leaving_official.as_ref(),
-        target: auth_target(&planned.auth, op::SWITCH),
+        target: auth_target(&planned.auth, op_name),
         stash,
         now: chrono::Utc::now().timestamp(),
     });
@@ -317,7 +333,7 @@ pub(crate) fn predicted_auth_file(
     owner: &Owner<'_>,
     target: &Target<'_>,
 ) -> Result<Option<Value>, AppError> {
-    let (auth_plan, live) = predicted_auth(db, owner, target, &Prepared::default())?;
+    let (auth_plan, live) = predicted_auth(db, owner, target, &Prepared::default(), op::SWITCH)?;
     Ok(file_after(&auth_plan, live.as_ref()))
 }
 
@@ -631,7 +647,7 @@ pub(crate) fn plan(
     // 「暂停使用官方登录」只管代理契约：直连照常。
     let without_login = matches!(target, Target::Proxy { .. })
         && crate::settings::codex_proxy_without_official_login();
-    let (route, stamp, auth) = match (target, &projection) {
+    let (mut route, stamp, auth) = match (target, &projection) {
         (Target::Direct(None), _) | (_, None) => (RouteWrite::Default, None, AuthGoal::KeepNative),
         (Target::Direct(Some(provider)), Some(projection)) => {
             let auth = match &managed_login {
@@ -789,7 +805,7 @@ pub(crate) fn plan(
             effort.as_deref(),
         ));
     }
-    let catalog = match (stack_catalog, provider, &projection) {
+    let mut catalog = match (stack_catalog, provider, &projection) {
         (Some(catalog), _, _) => {
             // 窗口类全局键会覆盖目录里的每一行，改由各家写进自己的行。
             exclusive.retain(|(key, _)| !STACK_SUNK_WINDOW_KEYS.contains(&key.as_str()));
@@ -806,6 +822,46 @@ pub(crate) fn plan(
         }
         _ => None,
     };
+    let mut subscription = None;
+    if !official && !without_login && matches!(target, Target::Proxy { .. }) {
+        if let (Some(NativeRows::Fetched { identity, rows }), Some(provider), Some(projection)) =
+            (&prepared.native, provider, &projection)
+        {
+            // A card with just a default model doesn't normally need a catalog.
+            // Materialize its own row first so adding [sub] never changes the default.
+            if catalog.is_none() {
+                let config_text = projection.catalog_input_text();
+                let models = codex_stack_third_party_rows(&CodexCatalogRow {
+                    settings: &provider.settings_config,
+                    config_text: &config_text,
+                    profile: crate::proxy::providers::resolve_codex_catalog_tool_profile(provider),
+                    model_api_formats: crate::proxy::providers::model_api_format::catalog_formats(
+                        provider,
+                    )
+                    .as_ref(),
+                })?;
+                if !models.is_empty() {
+                    catalog = Some(serde_json::json!({"models": models}));
+                }
+            }
+            if let Some(catalog) = &mut catalog {
+                let models = append_subscription_rows(catalog, rows, !stack.is_empty());
+                if !models.is_empty() {
+                    subscription = Some(CodexSubscription {
+                        login_digest: crate::live::engine::sha256_hex(identity.as_bytes()),
+                        models,
+                    });
+                    // The local proxy needs the client's native login for [sub].
+                    // A custom table's placeholder takes precedence over login.
+                    if let RouteWrite::Custom(table) = &mut route {
+                        table.remove("experimental_bearer_token");
+                        table.insert("requires_openai_auth", toml_edit::value(true));
+                    }
+                    exclusive.retain(|(key, _)| !STACK_SUNK_WINDOW_KEYS.contains(&key.as_str()));
+                }
+            }
+        }
+    }
     let catalog = catalog
         .map(|catalog| sorted_json_bytes(&catalog))
         .transpose()?;
@@ -828,7 +884,7 @@ pub(crate) fn plan(
         AuthGoal::Official(row_auth) => codex_login::official_login_requirement(row_auth),
         _ => None,
     };
-    let contract = contract_of(
+    let mut contract = contract_of(
         target,
         &config,
         catalog.as_deref(),
@@ -837,6 +893,7 @@ pub(crate) fn plan(
         openai_route.is_some(),
         without_login,
     );
+    contract.codex_subscription = subscription;
     Ok(Planned {
         config,
         stamp,
@@ -853,6 +910,62 @@ pub(crate) fn plan(
             .map(str::to_string),
         contract,
     })
+}
+
+/// Preserve the account's native capabilities. Only the picker label and
+/// client-facing ID differ from the upstream model. Keep third-party IDs intact.
+fn append_subscription_rows(catalog: &mut Value, rows: &[Value], stacked: bool) -> Vec<String> {
+    let Some(entries) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut published = Vec::new();
+    let mut ordered: Vec<_> = rows
+        .iter()
+        .filter(|row| row["visibility"] == "list")
+        .collect();
+    ordered.sort_by_key(|row| row["priority"].as_i64().unwrap_or(i64::MAX));
+    let mut priority = entries
+        .iter()
+        .filter_map(|row| row["priority"].as_i64())
+        .max()
+        .unwrap_or(0);
+    for row in ordered {
+        let Some(model) = row["slug"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let alias = format!("{}{model}", crate::mode::stack::CODEX_SUB_PREFIX);
+        if entries.iter().any(|entry| entry["slug"] == alias) {
+            continue;
+        }
+        let mut entry = row.clone();
+        entry["slug"] = Value::String(alias);
+        label_subscription(&mut entry, model);
+        priority = priority.saturating_add(1);
+        entry["priority"] = priority.into();
+        if stacked
+            && crate::settings::codex_stack_classic_tools()
+            && entry["multi_agent_version"] != "disabled"
+        {
+            entry["multi_agent_version"] = "v1".into();
+        }
+        entries.push(entry);
+        published.push(model.to_string());
+    }
+    published
+}
+
+fn label_subscription(entry: &mut Value, model: &str) {
+    let name = entry["display_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(model);
+    if !name.starts_with("[sub] ") {
+        entry["display_name"] = Value::String(format!("[sub] {name}"));
+    }
 }
 
 /// 能不能加进 Stack：配置要能解析。之后才坏掉的成员在目录里跳过（见 [`stack_catalog`]）。
@@ -1066,10 +1179,27 @@ fn stack_catalog(
     let route_row = if is_official(route) {
         // 写了目录之后 Codex 只认文件里的模型：拿不到官方行时不能写出只有 Stack 模型的目录。
         match prepared.native.as_ref().and_then(NativeRows::rows) {
-            Some(rows) => CodexStackRoute::Official {
-                native: rows.to_vec(),
-                config_text: &route_text,
-            },
+            Some(rows) => {
+                let mut native = rows.to_vec();
+                if prepared
+                    .native
+                    .as_ref()
+                    .and_then(NativeRows::identity)
+                    .is_some()
+                    && !crate::settings::codex_proxy_without_official_login()
+                {
+                    for row in &mut native {
+                        if row["visibility"] == "list" {
+                            let model = row["slug"].as_str().unwrap_or_default().to_string();
+                            label_subscription(row, &model);
+                        }
+                    }
+                }
+                CodexStackRoute::Official {
+                    native,
+                    config_text: &route_text,
+                }
+            }
             None => {
                 if prepared.native.is_some() {
                     log::warn!("读取不到 Codex 模型列表，Stack 模型暂不发布");
@@ -1201,6 +1331,10 @@ fn contract_of(
     if without_login {
         parts["without_login"] = Value::Bool(true);
     }
+    if let Some(identity) = prepared.native.as_ref().and_then(NativeRows::identity) {
+        parts["catalog_login"] =
+            Value::String(crate::live::engine::sha256_hex(identity.as_bytes()));
+    }
     let key = digest(Some(
         &serde_json::to_vec(&parts).expect("contract parts serialize"),
     ))
@@ -1208,6 +1342,7 @@ fn contract_of(
     Contract {
         version: CONTRACT_VERSION,
         key,
+        codex_subscription: None,
         exclusive: config
             .exclusive
             .iter()

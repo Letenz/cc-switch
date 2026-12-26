@@ -7,8 +7,9 @@
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
+use url::Url;
 
 /// 获取到的模型信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +31,8 @@ pub struct FetchedModel {
 struct ModelsResponse {
     data: Option<Vec<ModelEntry>>,
     models: Option<serde_json::Value>,
+    #[serde(flatten)]
+    pagination: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +124,7 @@ fn models_from_response(
 }
 
 const FETCH_TIMEOUT_SECS: u64 = 15;
+const MAX_MODEL_PAGES: usize = 256;
 const MAX_REQUEST_HEADERS: usize = 64;
 const MAX_HEADER_NAME_BYTES: usize = 256;
 const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
@@ -168,7 +172,7 @@ pub async fn fetch_models(
             .or_else(|| base.strip_suffix("/v1"))
             .unwrap_or(base);
         // 默认每页只回 50 个（Gemini / Gemma / Imagen / Veo 加起来早已超出），
-        // 这里不翻页，直接要最大页。
+        // 先要最大页，仍有 nextPageToken 时接着取。
         vec![format!("{base}/v1beta/models?pageSize=1000")]
     } else {
         build_models_url_candidates(base_url, is_full_url, models_url_override)?
@@ -186,30 +190,21 @@ pub async fn fetch_models(
             "[ModelFetch] Trying endpoint: {}",
             crate::url_for_log_with_secrets(url, &known_secrets)
         );
-        let request = crate::proxy::http_client::get_for_url(url)
-            .get(url)
-            .headers(headers.clone())
-            .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS));
-        let response = match request.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return Err(format!("Request failed: {e}"));
-            }
-        };
+        let response =
+            get_page(&crate::proxy::http_client::get_for_url(url), url, &headers).await?;
 
         let status = response.status();
 
         if status.is_success() {
-            let resp: ModelsResponse = response
-                .json()
-                .await
-                .map_err(|e| format!("Failed to parse response: {e}"))?;
-
-            return Ok(models_from_response(
-                resp,
+            return collect_pages(
+                url,
+                response,
+                &headers,
                 api_format,
                 include_non_chat_models,
-            ));
+                &known_secrets,
+            )
+            .await;
         }
 
         if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
@@ -232,6 +227,286 @@ pub async fn fetch_models(
         "All candidates failed: {}",
         last_err.unwrap_or_else(|| "no candidates".to_string())
     ))
+}
+
+async fn get_page(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+) -> Result<reqwest::Response, String> {
+    client
+        .get(url)
+        .headers(headers.clone())
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {}", e.without_url()))
+}
+
+// Only change pagination parameters on the original endpoint. A response must
+// never be able to redirect the provider's API key or custom headers elsewhere.
+fn with_params(url: &Url, params: &[(&str, &str)]) -> Url {
+    let mut next = url.clone();
+    next.query_pairs_mut()
+        .clear()
+        .extend_pairs(
+            url.query_pairs()
+                .filter(|(name, _)| !params.iter().any(|(key, _)| name == *key)),
+        )
+        .extend_pairs(params);
+    next
+}
+
+fn next_link(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .find_map(|link| {
+            let (href, rel) = link.trim().strip_prefix('<')?.split_once('>')?;
+            rel.split(';')
+                .any(|param| matches!(param.trim(), "rel=\"next\"" | "rel=next"))
+                .then(|| href.to_string())
+        })
+}
+
+fn linked_page(endpoint: &Url, link: &str) -> Result<Url, String> {
+    let next = endpoint
+        .join(link)
+        .map_err(|_| "Invalid model list pagination link")?;
+    if next.origin() != endpoint.origin()
+        || next.path() != endpoint.path()
+        || next.username() != endpoint.username()
+        || next.password() != endpoint.password()
+    {
+        return Err("Model list pagination must stay on the original endpoint".into());
+    }
+    let pairs: Vec<_> = next.query_pairs().collect();
+    let params: Vec<_> = pairs
+        .iter()
+        .map(|(key, value)| (key.as_ref(), value.as_ref()))
+        .collect();
+    Ok(with_params(endpoint, &params))
+}
+
+impl ModelsResponse {
+    fn page_len(&self) -> usize {
+        self.data.as_ref().map_or_else(
+            || {
+                self.models
+                    .as_ref()
+                    .and_then(|m| m.as_array())
+                    .map_or(0, Vec::len)
+            },
+            Vec::len,
+        )
+    }
+
+    fn field(&self, name: &str) -> Option<&serde_json::Value> {
+        self.pagination
+            .get(name)
+            .or_else(|| self.pagination.get("pagination")?.get(name))
+    }
+
+    fn number(&self, name: &str) -> Option<u64> {
+        let value = self.field(name)?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    }
+
+    fn next_url(&self, url: &Url, api_format: Option<&str>, offset: u64) -> Option<Url> {
+        let has_more = self.has_more();
+        for (field, key) in [
+            ("nextPageToken", "pageToken"),
+            ("next_page_token", "page_token"),
+            ("next_cursor", "cursor"),
+            ("nextCursor", "cursor"),
+        ] {
+            if let Some(token) = self
+                .field(field)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+            {
+                return Some(with_params(url, &[(key, token)]));
+            }
+        }
+        if let Some(page) = self
+            .number("next_page")
+            .or_else(|| self.number("nextPage"))
+            .filter(|p| *p > 0)
+        {
+            return Some(with_params(url, &[("page", &page.to_string())]));
+        }
+        if let Some(next) = self.number("next_offset") {
+            return Some(with_params(url, &[("offset", &next.to_string())]));
+        }
+        let total = self.number("total").or_else(|| self.number("total_count"));
+        let current_page = self.number("page").or_else(|| self.number("current_page"));
+        let more_pages = current_page
+            .zip(self.number("total_pages"))
+            .is_some_and(|(p, n)| p < n);
+        if has_more != Some(true) && total.is_none_or(|n| offset >= n) && !more_pages {
+            return None;
+        }
+        if let Some(page) = current_page {
+            return Some(with_params(
+                url,
+                &[("page", &page.checked_add(1)?.to_string())],
+            ));
+        }
+        if self.field("offset").is_some() || (total.is_some() && self.field("last_id").is_none()) {
+            return Some(with_params(url, &[("offset", &offset.to_string())]));
+        }
+        // Use the last *raw* entry, before filtering non-chat models or sorting.
+        let last = self
+            .field("last_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| self.data.as_ref()?.last().map(|entry| entry.id.as_str()))?;
+        let key = if api_format == Some("anthropic-messages")
+            || (self.field("first_id").is_some()
+                && self.field("last_id").is_some()
+                && self.field("object").is_none())
+        {
+            "after_id"
+        } else {
+            "after"
+        };
+        Some(with_params(url, &[(key, last)]))
+    }
+
+    fn has_more(&self) -> Option<bool> {
+        self.field("has_more")
+            .or_else(|| self.field("hasMore"))
+            .and_then(|m| m.as_bool())
+    }
+
+    fn link(&self) -> Option<&str> {
+        self.field("next")
+            .or_else(|| self.field("links")?.get("next"))
+            .or_else(|| self.field("next_url"))
+            .and_then(|next| next.as_str())
+            .filter(|link| link.starts_with(['?', '/']) || link.contains("://"))
+    }
+}
+
+async fn collect_pages(
+    endpoint: &str,
+    mut response: reqwest::Response,
+    headers: &HeaderMap,
+    api_format: Option<&str>,
+    include_non_chat_models: bool,
+    known_secrets: &[String],
+) -> Result<Vec<FetchedModel>, String> {
+    let mut url = Url::parse(endpoint).map_err(|e| e.to_string())?;
+    let mut seen = HashSet::new();
+    let mut models = BTreeMap::new();
+    let mut offset = 0;
+    let mut probe = None;
+    let mut page_number = 0;
+    let mut raw_ids = HashSet::new();
+    let mut last_id = String::new();
+    let root = url.clone();
+    let mut page_client = None;
+    for _ in 0..MAX_MODEL_PAGES {
+        if !seen.insert(url.clone()) {
+            return Err("Model list pagination repeated the same cursor".into());
+        }
+        let link = next_link(response.headers());
+        let page: ModelsResponse = response
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse response: {}", e.without_url()))?;
+        let count = page.page_len();
+        let before = raw_ids.len();
+        raw_ids.extend(page.data.iter().flatten().map(|item| item.id.clone()));
+        let repeated = page.data.is_some() && before > 0 && raw_ids.len() == before;
+        if !repeated {
+            offset += count as u64;
+            page_number += 1;
+            if let Some(item) = page.data.as_ref().and_then(|data| data.last()) {
+                last_id.clone_from(&item.id);
+            }
+        }
+        let next = if page.has_more() == Some(false) {
+            None
+        } else if let Some(next) = link.as_deref().or_else(|| page.link()) {
+            Some(linked_page(&root, next)?)
+        } else {
+            page.next_url(&url, api_format, offset)
+        };
+        let can_probe = page.data.is_some()
+            && (count == 100 || (probe == Some(0) && count == 1000))
+            && api_format.is_none()
+            && page.has_more().is_none()
+            && page.field("total").is_none()
+            && page.field("total_count").is_none()
+            && page.field("total_pages").is_none()
+            && (page_number == 1 || probe.is_some());
+        for model in models_from_response(page, api_format, include_non_chat_models) {
+            models.entry(model.id.clone()).or_insert(model);
+        }
+        if next.is_none() && !can_probe {
+            return Ok(models.into_values().collect());
+        }
+        let client = match &page_client {
+            Some(client) => client,
+            None => page_client.insert(crate::proxy::http_client::no_redirect_for_url(endpoint)?),
+        };
+        if let Some(next) = next {
+            if repeated {
+                return Err("Model list pagination did not advance".into());
+            }
+            url = next;
+            probe = None;
+            response = get_page(client, url.as_str(), headers).await?;
+        } else {
+            // Some relays silently cap /models at 100. Try one convention at a
+            // time, then stick with the first one that advances the list.
+            let mut attempt = match probe {
+                Some(0) if !repeated => {
+                    // A larger first page replaces the original 100 entries.
+                    offset = count as u64;
+                    page_number = 1;
+                    1
+                }
+                Some(_) if repeated && page_number > 1 => {
+                    return Ok(models.into_values().collect())
+                }
+                _ => probe.unwrap_or(0) + usize::from(repeated),
+            };
+            loop {
+                let (key, value) = match attempt {
+                    0 => ("limit", "1000".to_string()),
+                    1 => ("after", last_id.clone()),
+                    2 => ("after_id", last_id.clone()),
+                    3 => ("offset", offset.to_string()),
+                    4 => ("page", (page_number + 1).to_string()),
+                    _ => return Ok(models.into_values().collect()),
+                };
+                url = with_params(&root, &[(key, &value)]);
+                if !seen.contains(&url) {
+                    response = get_page(client, url.as_str(), headers).await?;
+                    if !matches!(response.status().as_u16(), 400 | 404 | 405 | 422) {
+                        probe = Some(attempt);
+                        break;
+                    }
+                }
+                if page_number > 1 {
+                    return Ok(models.into_values().collect());
+                }
+                attempt += 1;
+            }
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = redact_model_fetch_error_body(
+                response.text().await.unwrap_or_default(),
+                known_secrets,
+            );
+            return Err(format!("HTTP {status}: {body}"));
+        }
+    }
+    Err("Too many pages in the model list".into())
 }
 
 fn redact_model_fetch_error_body(body: String, known_secrets: &[String]) -> String {
@@ -431,6 +706,130 @@ fn ends_with_version_segment(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    async fn mock_list(
+        handler: impl Fn(BTreeMap<String, String>) -> serde_json::Value + Send + Sync + Clone + 'static,
+    ) -> Result<Vec<FetchedModel>, String> {
+        use axum::{extract::Query, routing::get, Json, Router};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/v1/models", get(move |headers: HeaderMap, Query(params): Query<BTreeMap<String, String>>| async move {
+            assert_eq!(headers[AUTHORIZATION], "Bearer test");
+            assert_eq!(params["tenant"], "sample");
+            Json(handler(params))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = fetch_models(
+            &base,
+            "test",
+            false,
+            Some(&format!("{base}/v1/models?tenant=sample")),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn model_list_follows_raw_cursor_before_filter_and_deduplicates() {
+        let models = mock_list(|params| {
+            match params.get("after").map(String::as_str) {
+                None => json!({"data":[{"id":"z","owned_by":"first"},{"id":"image/1+2","supported_endpoint_types":["image-generation"]}], "has_more":true}),
+                Some("image/1+2") => json!({"data":[{"id":"z"},{"id":"a"}],"has_more":true,"last_id":"cursor&2"}),
+                Some("cursor&2") => json!({"data":[{"id":"b"}],"has_more":false}),
+                _ => panic!("wrong cursor"),
+            }
+        }).await.unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "z"]
+        );
+        assert_eq!(models[2].owned_by.as_deref(), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn model_list_handles_silent_hundred_row_cap_and_unpaged_servers() {
+        for mode in ["limit", "offset", "page", "after", "unpaged"] {
+            let models = mock_list(move |params| {
+                let number = |key: &str| params.get(key).and_then(|s| s.parse::<usize>().ok());
+                let start = match mode {
+                    "offset" => number("offset").unwrap_or(0),
+                    "page" => 100 * (number("page").unwrap_or(1) - 1),
+                    "after" => number("after").map_or(0, |n| n + 1),
+                    _ => 0,
+                };
+                let limit = if mode == "limit" { number("limit").unwrap_or(100) } else { 100 };
+                json!({"data":(start..(start+limit).min(237)).map(|n| json!({"id":n.to_string()})).collect::<Vec<_>>()})
+            }).await.unwrap();
+            let expected = if mode == "unpaged" { 100 } else { 237 };
+            assert_eq!(models.len(), expected, "{mode}");
+            assert!(models.iter().any(|m| m.id == (expected - 1).to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn model_list_uses_same_endpoint_for_links_and_preserves_existing_params() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::LINK,
+            HeaderValue::from_static(
+                "</v1/models?page=1>; rel=\"prev\", </v1/models?page=3>; rel=\"next\"",
+            ),
+        );
+        assert_eq!(next_link(&headers).as_deref(), Some("/v1/models?page=3"));
+        let rows = mock_list(|params| match params.get("page").map(String::as_str) {
+            None => json!({"data":[{"id":"a"}],"links":{"next":"?page=2"}}),
+            Some("2") => json!({"data":[{"id":"b"}],"next":"/v1/models?page=3"}),
+            Some("3") => json!({"data":[{"id":"c"}]}),
+            _ => panic!("unexpected page"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        let broken =
+            mock_list(|_| json!({"data":[],"next":"https://other.example/v1/models?page=2"})).await;
+        assert!(broken.unwrap_err().contains("original endpoint"));
+    }
+
+    #[tokio::test]
+    async fn model_list_honors_explicit_tokens_numbers_and_limits() {
+        for mode in ["cursor", "token", "page", "offset", "after_id"] {
+            let rows = mock_list(move |params| {
+                let (key, value) = match mode {
+                    "cursor" => ("cursor", "a+b"),
+                    "token" => ("pageToken", "a+b"),
+                    "page" => ("page", "2"),
+                    "offset" => ("offset", "1"),
+                    _ => ("after_id", "a"),
+                };
+                if params.get(key).map(String::as_str) == Some(value) {
+                    return json!({"data":[{"id":"b"}], "has_more":false});
+                }
+                match mode {
+                    "cursor" => json!({"data":[{"id":"a"}], "next_cursor":"a+b"}),
+                    "token" => json!({"data":[{"id":"a"}], "nextPageToken":"a+b"}),
+                    "page" => json!({"data":[{"id":"a"}], "pagination":{"page":1,"total_pages":2}}),
+                    "offset" => json!({"data":[{"id":"a"}], "total":2, "offset":0}),
+                    _ => json!({"data":[{"id":"a"}], "first_id":"a","last_id":"a","has_more":true}),
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 2, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_list_stops_on_broken_pagination_instead_of_reporting_partial_success() {
+        let result = mock_list(|_| json!({"data":[{"id":"a"}], "next_cursor":"unchanged"})).await;
+        assert!(result.unwrap_err().contains("pagination"));
+    }
 
     #[test]
     fn model_fetch_headers_follow_pi_api_format() {

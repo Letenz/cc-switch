@@ -2,6 +2,7 @@
 //!
 //! 负责将请求转发到上游Provider，支持故障转移
 
+mod codex_subscription;
 mod copilot;
 mod diagnostics;
 mod endpoint;
@@ -56,6 +57,7 @@ use crate::{
     provider::{CodexCopilotApiFormat, LocalProxyRequestOverrides, Provider},
 };
 use bytes::Bytes;
+pub(crate) use codex_subscription::CodexRequestEncoding;
 use copilot::*;
 use diagnostics::*;
 use endpoint::*;
@@ -438,9 +440,9 @@ impl RequestForwarder {
     /// 内容派生的标识（OpenCode 会话指纹、Copilot 确定性请求 ID）仍是对已过滤正文算 SHA-256。
     /// 替换结果与原文相同的命中不改写、不计数。占位符跟随界面语言（没设过语言时按系统区域，
     /// 与托盘一致）。
-    fn apply_privacy_filter(&self, app_type: &AppType, body: &mut Value, stage: &str) {
+    fn apply_privacy_filter(&self, app_type: &AppType, body: &mut Value, stage: &str) -> bool {
         if !self.privacy_filter.enabled {
-            return;
+            return false;
         }
         let language = crate::tray::tray_language();
         let placeholders = super::privacy_filter::Placeholders::for_language(&language);
@@ -458,6 +460,7 @@ impl RequestForwarder {
                 self.session_id
             );
         }
+        count > 0
     }
 
     /// Copilot 优化的第 2、3 步：清洗孤立 tool_result（降级成文本）、合并 tool_result 与文本，
@@ -1463,40 +1466,72 @@ impl RequestForwarder {
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
     ) -> Result<(ProxyResponse, Option<String>, Option<String>), ProxyError> {
         let started = tokio::time::Instant::now();
-        // A rectified body cannot be recovered from the original wire bytes.
-        // Keep it only on Copilot paths, which can retry after a 401.
+        let image_fallback = self.rectifier_config.enabled
+            && self.rectifier_config.request_media_fallback
+            && matches!(attempt.app_type, AppType::Codex)
+            && super::providers::is_codex_responses_endpoint(attempt.endpoint);
+        // A previous history repair cannot be recovered from the original
+        // bytes. Preserve that repair if the next rejection is an image limit.
         let rectified_replay = (original_body.is_none()
-            && attempt
-                .adapter
-                .extract_base_url(attempt.provider)
-                .is_ok_and(|url| {
-                    is_managed_copilot_request(attempt.app_type, attempt.provider, &url)
-                }))
+            && ((image_fallback && super::media_sanitizer::contains_image_blocks(&body))
+                || attempt
+                    .adapter
+                    .extract_base_url(attempt.provider)
+                    .is_ok_and(|url| {
+                        is_managed_copilot_request(attempt.app_type, attempt.provider, &url)
+                    })))
         .then(|| body.clone());
         let mut retry_auto = false;
         let result = self
             .forward_once(
                 attempt,
                 body,
+                original_body.map(|original| original.bytes.as_ref()),
                 codex_upstream_format_out,
                 started,
                 &mut retry_auto,
             )
             .await;
-        if retry_auto {
-            let body = if let Some(original) = original_body {
+        let image_limit = result
+            .as_ref()
+            .err()
+            .filter(|_| {
+                image_fallback
+                    && *codex_upstream_format_out == Some(CodexUpstreamFormat::NativeResponses)
+            })
+            .and_then(super::media_sanitizer::rejected_image_limit);
+        if retry_auto || image_limit.is_some() {
+            let mut body = if let Some(original) = original_body {
                 let mut replay = original.replay()?;
                 self.prepare_provider_body(&mut replay, attempt.provider);
                 replay
+            } else if let Some(replay) = rectified_replay {
+                replay
             } else {
-                rectified_replay.ok_or_else(|| {
-                    ProxyError::Internal("Missing rectified Copilot retry body".into())
-                })?
+                return result;
             };
-            log::info!("[Copilot/Auto] Upstream returned 401, retrying with a fresh route");
+            if let Some(limit) = image_limit {
+                use super::providers::codex_compaction;
+                let compact = attempt
+                    .endpoint
+                    .split('?')
+                    .next()
+                    .is_some_and(|s| s.ends_with("/compact"))
+                    || codex_compaction::is_compaction_request(&body)
+                    || codex_compaction::is_local_compaction_request(&body);
+                let omitted =
+                    super::media_sanitizer::trim_excess_responses_images(&mut body, limit, compact);
+                if omitted == 0 {
+                    return result;
+                }
+                log::info!("[Codex] Image limit {limit}; retrying the same provider once with {omitted} older image(s) omitted");
+            } else {
+                log::info!("[Copilot/Auto] Upstream returned 401, retrying with a fresh route");
+            }
             self.forward_once(
                 attempt,
                 body,
+                None,
                 codex_upstream_format_out,
                 started,
                 &mut false,
@@ -1511,6 +1546,7 @@ impl RequestForwarder {
         &self,
         attempt: &Attempt<'_>,
         body: Value,
+        original_bytes: Option<&[u8]>,
         codex_upstream_format_out: &mut Option<CodexUpstreamFormat>,
         attempt_started: tokio::time::Instant,
         retry_auto: &mut bool,
@@ -1639,6 +1675,17 @@ impl RequestForwarder {
                 })?;
                 let request_model = body.get("model").and_then(|value| value.as_str());
                 super::codex_quota_protection::admit(token, headers, request_model).await?;
+                // Only a resolved [sub] model has both an explicit stack target
+                // and the built-in official provider. Keep standard routes intact.
+                if codex_stack_request && provider.id == crate::database::CODEX_OFFICIAL_PROVIDER_ID
+                {
+                    if super::providers::is_codex_responses_endpoint(endpoint) {
+                        *codex_upstream_format_out = Some(CodexUpstreamFormat::NativeResponses);
+                    }
+                    return self
+                        .forward_subscription(attempt, body, original_bytes, &base_url, token)
+                        .await;
+                }
                 quota_request = Some((token, request_model.map(str::to_owned)));
             }
         }
@@ -2946,6 +2993,8 @@ impl RequestForwarder {
                 }
             }
             Ok((response, resolved_claude_api_format, outbound_model))
+        } else if codex_official_auth_passthrough && status == http::StatusCode::FORBIDDEN {
+            Err(codex_official_forbidden(response, auto_deadline).await?)
         } else {
             Err(upstream_error(response, auto_deadline).await?)
         }

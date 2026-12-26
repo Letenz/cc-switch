@@ -37,6 +37,9 @@ const CLAUDE_SEPARATOR: &str = "--";
 /// Codex 的 Stack 模型 id：`ccs-<key>/<model>`。
 const CODEX_PREFIX: &str = "ccs-";
 const CODEX_SEPARATOR: char = '/';
+/// A leading dash cannot be allocated by `slug`. An existing third-party
+/// member named "sub" keeps its ordinary `ccs-sub/...` IDs.
+pub(crate) const CODEX_SUB_PREFIX: &str = "ccs--sub/";
 /// Claude Desktop 的 Stack 模型 id：`claude-fable-ccs-<6 位数字>`（[`desktop_code`]）。Desktop 的
 /// 选择器只收含 `claude` 等字样、又不含厂商名（kimi、glm、seed- 等一长串黑名单）的 id，所以 id
 /// 里放不下 key 和模型名，只放数字；末尾 8 位数字会被当成日期剥掉，所以是 6 位。`fable` 前缀让
@@ -801,6 +804,7 @@ pub struct StackTarget {
 /// 带保留前缀的 id 为什么解不出来。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StackMiss {
+    SubscriptionUnavailable,
     /// 这个应用不在 Stack 模式（路由模式下名单留着，但不发布、也不转发）。
     StackOff,
     /// key 没登记，或 id 切不出 key 和模型。
@@ -819,6 +823,9 @@ impl StackMiss {
     /// 返回给客户端的错误文案。
     pub fn message(&self, model: &str) -> String {
         match self {
+            Self::SubscriptionUnavailable => format!(
+                "订阅模型 {model} 当前不可用，请检查 Codex 登录并重新加载模型列表 (Subscription model {model} is unavailable. Check your Codex login and reload the model list.)"
+            ),
             Self::StackOff => format!(
                 "聚合的模型 {model} 只能在聚合模式下使用，当前没有开启聚合模式，请在模型列表里重新选择 (Aggregated model {model} only works in Stack mode, which is off; pick a model from the model list again)"
             ),
@@ -850,8 +857,8 @@ pub enum Resolved {
     Miss(StackMiss),
 }
 
-/// 解析请求里的模型 id。不带保留前缀时不读任何状态，路由请求的路径不变。带前缀的只在
-/// Stack 模式下解析：路由模式下名单留着，客户端手里旧的 Stack id 也不能转给名单里的那家。
+/// 普通 id 走默认路由，Codex 订阅别名在路由和聚合模式都有效。
+/// 其他带前缀的 id 只在聚合模式下解析，避免把旧 id 发给已移除的供应商。
 pub fn resolve(
     db: &Database,
     store: &DeviceStore,
@@ -864,6 +871,35 @@ pub fn resolve(
         Decoded::Code(code) => return resolve_desktop(db, store, app, model, code),
         Decoded::Stack { key, model, one_m } => (key, model, one_m),
     };
+    if *app == AppType::Codex && model.starts_with(CODEX_SUB_PREFIX) {
+        let mode = state::mode_state(store, app.as_str())?;
+        let published = mode
+            .contract
+            .as_ref()
+            .and_then(|c| c.codex_subscription.as_ref());
+        if !mode.is_proxy()
+            || !mode.attached
+            || crate::settings::codex_proxy_without_official_login()
+            || !published.is_some_and(|sub| sub.models.iter().any(|m| m == model_part))
+        {
+            return Ok(Resolved::Miss(StackMiss::SubscriptionUnavailable));
+        }
+        // Follow the client's own ChatGPT login. Never inherit an API key,
+        // endpoint, protocol override or account binding from a provider card.
+        let seed = crate::database::official_seed_for_app(app).expect("Codex official seed");
+        let mut provider = Provider::with_id(
+            seed.id.to_string(),
+            seed.name.to_string(),
+            serde_json::json!({"auth": {}, "config": ""}),
+            None,
+        );
+        provider.category = Some("official".into());
+        return Ok(Resolved::Hit(Box::new(StackTarget {
+            provider,
+            upstream_model: model_part.to_string(),
+            original_model: model.to_string(),
+        })));
+    }
     if !state::stack_mode(store, app.as_str())? {
         return Ok(Resolved::Miss(StackMiss::StackOff));
     }

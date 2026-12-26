@@ -83,6 +83,10 @@ pub(crate) struct OfficialLogin {
 }
 
 impl OfficialLogin {
+    pub(crate) fn digest(&self) -> String {
+        crate::live::engine::sha256_hex(self.identity.as_bytes())
+    }
+
     /// 从登录 JSON 取：要有有效的 access token、工作区 ID 和稳定的用户身份。取不到稳定
     /// 用户身份（没有 id_token，或里面没有 `sub`）时不拉取，和 Codex「身份不可用就不复用
     /// 缓存」同一取向。
@@ -630,6 +634,19 @@ pub(crate) fn rows_for_switch(login: &Result<OfficialLogin, OfficialSkip>) -> Na
     };
     *last_source_slot().lock_recover() = Some(source);
     rows
+}
+
+/// A third-party route must keep working without ChatGPT. Only the account's
+/// own catalog can advertise subscription access; the bundled list cannot.
+pub(crate) fn subscription_rows(login: &OfficialLogin) -> Option<NativeRows> {
+    match official_rows(&env(), login) {
+        Ok(Official::Listed(rows)) => Some(rows),
+        Ok(Official::NothingListed) => None,
+        Err(reason) => {
+            log::debug!("Codex subscription models unavailable: {reason}");
+            None
+        }
+    }
 }
 
 /// 能用的官方列表。

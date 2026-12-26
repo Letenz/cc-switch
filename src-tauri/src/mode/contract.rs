@@ -36,6 +36,7 @@ pub fn claude(projection: &ClaudeProjection) -> Contract {
         version: CONTRACT_VERSION,
         key: key_of(&parts),
         exclusive: projection.exclusive.clone(),
+        codex_subscription: None,
     }
 }
 
@@ -49,6 +50,7 @@ pub fn gemini(projection: &GeminiProjection) -> Contract {
             "projection": projection.to_value(),
         })),
         exclusive: Map::new(),
+        codex_subscription: None,
     }
 }
 
@@ -63,6 +65,7 @@ pub fn grok(projection: &GrokProjection) -> Contract {
             "projection": projection.to_value(),
         })),
         exclusive: Map::new(),
+        codex_subscription: None,
     }
 }
 
@@ -77,6 +80,7 @@ pub fn agy(projection: &AgyProjection) -> Contract {
             "top": sorted(&projection.top),
         })),
         exclusive: Map::new(),
+        codex_subscription: None,
     }
 }
 
@@ -91,6 +95,7 @@ pub fn claude_desktop(profile: &Value) -> Contract {
             "profile": profile,
         })),
         exclusive: Map::new(),
+        codex_subscription: None,
     }
 }
 

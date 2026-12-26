@@ -159,7 +159,7 @@ function EnterBody({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pickedProvider = eligible.find((p) => p.id === pick);
-  // 官方账号只能做聚合的默认、不能做成员（Codex）：选了别家，它的模型就进不了聚合
+  // 第三方做默认时，说明本机 ChatGPT 登录的订阅模型如何分流。
   const officialLeftOut =
     target === "stack" &&
     pickedProvider !== undefined &&

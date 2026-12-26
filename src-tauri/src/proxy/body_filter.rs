@@ -68,18 +68,30 @@ pub fn filter_private_params(body: Value) -> Value {
 /// // output 包含 _metadata，不包含 _internal_id
 /// ```
 pub fn filter_private_params_with_whitelist(mut body: Value, whitelist: &[String]) -> Value {
+    strip_private_params(&mut body, whitelist);
+    body
+}
+
+/// A caller reusing wire bytes must know if any private fields were removed.
+pub(super) fn strip_private_params(body: &mut Value, whitelist: &[String]) -> bool {
     let whitelist_set: HashSet<&str> = whitelist.iter().map(|s| s.as_str()).collect();
     let mut removed_keys = Vec::new();
+    let mut changed = false;
     filter_recursive_with_whitelist(
-        &mut body,
+        body,
         FilterScope::Normal,
-        &mut removed_keys,
+        &mut |key| {
+            changed = true;
+            if log::log_enabled!(log::Level::Debug) {
+                removed_keys.push(key.to_owned());
+            }
+        },
         &whitelist_set,
     );
     if !removed_keys.is_empty() {
         log::debug!("[BodyFilter] 过滤私有参数: {removed_keys:?}");
     }
-    body
+    changed
 }
 
 /// 当前递归位置属于哪一类名字空间。
@@ -97,7 +109,7 @@ enum FilterScope {
 fn filter_recursive_with_whitelist(
     value: &mut Value,
     scope: FilterScope,
-    removed_keys: &mut Vec<String>,
+    on_remove: &mut impl FnMut(&str),
     whitelist: &HashSet<&str>,
 ) {
     // 工具入参是用户数据，内部的 `_` 前缀键不是网关私有字段。
@@ -119,9 +131,7 @@ fn filter_recursive_with_whitelist(
                     && !whitelist.contains(key.as_str())
                     && scope != FilterScope::SchemaNameMap
                 {
-                    if log::log_enabled!(log::Level::Debug) {
-                        removed_keys.push(key.clone());
-                    }
+                    on_remove(key);
                     false
                 } else {
                     let child_scope = if matches_schema_name_map(key) {
@@ -131,14 +141,14 @@ fn filter_recursive_with_whitelist(
                     } else {
                         FilterScope::Normal
                     };
-                    filter_recursive_with_whitelist(val, child_scope, removed_keys, whitelist);
+                    filter_recursive_with_whitelist(val, child_scope, on_remove, whitelist);
                     true
                 }
             });
         }
         Value::Array(arr) => {
             for value in arr {
-                filter_recursive_with_whitelist(value, scope, removed_keys, whitelist);
+                filter_recursive_with_whitelist(value, scope, on_remove, whitelist);
             }
         }
         _ => {}

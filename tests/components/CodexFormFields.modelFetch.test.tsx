@@ -693,6 +693,36 @@ describe("Codex model-fetch lifecycle", () => {
       expect(toast.error).toHaveBeenCalledTimes(1);
     }
   });
+  it("can find and add a model beyond the first 100 fetched entries", async () => {
+    vi.mocked(fetchModelsForConfig).mockResolvedValue(
+      Array.from({ length: 237 }, (_, index) => ({
+        id: `model-${index + 1}`,
+        ownedBy: null,
+      })),
+    );
+    const props = makeProps("config");
+    render(<Harness {...props} />);
+    fireEvent.click(fetchButton());
+    const picker = within(await screen.findByRole("dialog"));
+    fireEvent.change(
+      picker.getByLabelText("providerForm.searchModelPlaceholder"),
+      {
+        target: { value: "model-237" },
+      },
+    );
+    fireEvent.click(picker.getByRole("checkbox", { name: "model-237" }));
+    fireEvent.click(
+      picker.getByRole("button", { name: "providerForm.modelPicker.apply" }),
+    );
+    await waitFor(() =>
+      expect(props.onCatalogModelsChange).toHaveBeenLastCalledWith(
+        expect.arrayContaining([
+          expect.objectContaining({ model: "model-237" }),
+        ]),
+      ),
+    );
+  });
+
   it("removes unchecked catalog rows and moves the default to the new first row", async () => {
     vi.mocked(fetchModelsForConfig).mockResolvedValue([
       { id: "model-1", ownedBy: null },

@@ -511,7 +511,7 @@ async fn write_proxy(
             };
             let mut prepared =
                 codex_direct::prepare(&state.codex_oauth_manager, &owner, &spec).map_err(err)?;
-            codex_direct::prepare_official_rows(&state.db, &owner, &spec, &mut prepared)
+            codex_direct::prepare_official_rows(&state.db, &owner, &spec, &mut prepared, op_name)
                 .await
                 .map_err(err)?;
             let planned = codex_direct::plan(&state.db, &owner, &spec, &prepared).map_err(err)?;
@@ -1798,7 +1798,7 @@ pub async fn resync_route(state: &AppState, app: &AppType) -> Result<(), String>
     resync_route_locked(state, app).await.map(|_| ())
 }
 
-/// 后台检查（CC Switch 启动时和之后每 15 分钟）：Codex 官方做路由、发布了 Stack 模型时，
+/// 后台检查（CC Switch 启动时和之后每 15 分钟）：Codex 代理需要合并官方目录时，
 /// 目标登录的官方模型缓存没有或过期了就刷新（一定联网）；客户端落后于缓存（列表刚变，
 /// 或者之前重写失败了）就重写客户端文件。
 pub async fn check_codex_official_models(state: &AppState) {
@@ -1855,7 +1855,7 @@ async fn resync_codex_models(state: &AppState) -> Result<(), String> {
         .map_err(err)
 }
 
-/// 现在（代理模式、接着、官方做路由、发布了 Stack 模型时）Codex 会用的登录。
+/// 现在代理模式下 Codex 会用的登录。
 fn codex_official_login_now(
     state: &AppState,
     app: &AppType,
@@ -1876,9 +1876,22 @@ fn codex_official_login_now(
         stack: &members,
     };
     let prepared = codex_direct::prepare(&state.codex_oauth_manager, &owner, &spec).map_err(err)?;
-    codex_direct::predicted_official_login(&state.db, &owner, &spec, &prepared)
-        .map(Result::ok)
-        .map_err(err)
+    let login =
+        codex_direct::predicted_official_login(&state.db, &owner, &spec, &prepared, op::SWITCH)
+            .map(Result::ok)
+            .map_err(err)?;
+    if !codex_direct::is_official(&route) {
+        let published = mode
+            .contract
+            .as_ref()
+            .and_then(|c| c.codex_subscription.as_ref());
+        if published.map(|sub| sub.login_digest.as_str())
+            != login.as_ref().map(|l| l.digest()).as_deref()
+        {
+            codex_official_models::mark_client_behind();
+        }
+    }
+    Ok(login)
 }
 
 /// 代理换了地址之后，按新地址重写每个接上代理的应用。一个应用失败（比如配置文件解析

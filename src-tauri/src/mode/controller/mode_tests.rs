@@ -6412,6 +6412,294 @@ fn codex_official_stack_rows() -> Vec<Provider> {
     rows
 }
 
+#[tokio::test]
+#[serial]
+async fn codex_subscription_and_relay_keep_same_name_models_separate() {
+    let _home = Home::new();
+    let login = chatgpt("ws", "alice");
+    seed_codex("", Some(&login));
+    let mut models = native_models(&[("gpt-shared", 2), ("hidden", 0), ("gpt-other", 1)]);
+    models[0]["display_name"] = json!("Shared GPT");
+    models[0]["context_window"] = json!(400_000);
+    models[1]["visibility"] = json!("hide");
+    let fake = fake_models(
+        vec![Fetch::Models { models, etag: None }],
+        CodexKeychainLogin::Missing,
+        None,
+    );
+    let [_, other, _] = codex_stack_rows();
+    let relay = codex_native(
+        "shared",
+        "https://relay.example/v1",
+        "model_context_window = 128000\n",
+        Some(json!({"models":[{"model":"gpt-shared", "displayName":"My relay"}]})),
+    );
+    let app = AppType::Codex;
+    let state = state_with(app.clone(), &[relay, other], "shared").await;
+    let resolve =
+        |id: &str| stack::resolve(&state.db, &DeviceStore::for_device(), &app, id).unwrap();
+    let alias = "ccs--sub/gpt-shared";
+    let check = || {
+        assert!(matches!(resolve("gpt-shared"), stack::Resolved::Plain));
+        assert_eq!(in_use(&state, &app).as_deref(), Some("shared"));
+        let stack::Resolved::Hit(target) = resolve(alias) else {
+            panic!("missing sub route")
+        };
+        assert_eq!(target.upstream_model, "gpt-shared");
+        assert_eq!(target.original_model, alias);
+        assert!(crate::proxy::providers::is_codex_official_provider(
+            &target.provider
+        ));
+        assert_eq!(target.provider.settings_config["auth"], json!({}));
+        assert!(matches!(
+            resolve("ccs--sub/hidden"),
+            stack::Resolved::Miss(_)
+        ));
+        assert!(matches!(
+            resolve("ccs--sub/invented"),
+            stack::Resolved::Miss(_)
+        ));
+        assert_eq!(codex_login_on_disk(), login);
+        let catalog = codex_catalog();
+        let rows = catalog["models"].as_array().unwrap();
+        assert_eq!(rows[0]["slug"], "gpt-shared");
+        assert_eq!(rows[0]["display_name"], "My relay");
+        let sub = rows.iter().find(|row| row["slug"] == alias).unwrap();
+        assert_eq!(sub["display_name"], "[sub] Shared GPT");
+        assert_eq!(sub["context_window"], 400_000);
+        assert!(codex_doc().get("model_context_window").is_none());
+        let imported = crate::codex_config::read_codex_model_catalog_simplified_from_live()
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported["models"].as_array().unwrap().len(), 1);
+        assert_eq!(imported["models"][0]["model"], "gpt-shared");
+    };
+    enter(&state, &app, false).await.expect("route");
+    assert_eq!(catalog_slugs(), ["gpt-shared", "ccs--sub/gpt-other", alias]);
+    check();
+    enter(&state, &app, true).await.expect("stack");
+    set_codex_member(&state, "deepseek", true).await;
+    check();
+    assert!(
+        matches!(resolve("ccs-deepseek/deepseek-v4-pro"), stack::Resolved::Hit(hit) if hit.provider.id == "deepseek")
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    fs::remove_file(codex_auth_path()).unwrap();
+    check_codex_official_models(&state).await;
+    assert_eq!(
+        catalog_slugs(),
+        ["gpt-shared", "ccs-deepseek/deepseek-v4-pro"]
+    );
+    assert!(matches!(resolve(alias), stack::Resolved::Miss(_)));
+    exit(&state, &app).await.unwrap();
+    assert!(matches!(resolve(alias), stack::Resolved::Miss(_)));
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_subscription_follows_client_login_and_respects_pausing() {
+    let _home = Home::new();
+    let login = chatgpt("ws", "alice");
+    seed_codex("", Some(&login));
+    let fake = fake_models(vec![official_list(&[])], CodexKeychainLogin::Missing, None);
+    let mut relay = codex_native("slow", "https://relay.example/v1", "", None);
+    relay.settings_config["config"] = json!(format!(
+        "{}stream_idle_timeout_ms = 900000\n",
+        relay.settings_config["config"].as_str().unwrap()
+    ));
+    let app = AppType::Codex;
+    let state = state_with(app.clone(), &[relay], "slow").await;
+    let set_paused = |paused| {
+        let mut settings = crate::settings::get_settings();
+        settings.codex_proxy_without_official_login = paused;
+        crate::settings::update_settings(settings).unwrap();
+    };
+    set_paused(true);
+    enter(&state, &app, false).await.unwrap();
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert!(codex_doc().get("model_catalog_json").is_none());
+    set_paused(false);
+    resync_codex_proxy(&state).await.unwrap();
+    assert_eq!(
+        catalog_slugs(),
+        ["gpt-slow", "ccs--sub/gpt-6-sol", "ccs--sub/gpt-5.5"]
+    );
+    let doc = codex_doc();
+    let table = &doc["model_providers"]["custom"];
+    assert_eq!(table["requires_openai_auth"].as_bool(), Some(true));
+    assert!(table.get("experimental_bearer_token").is_none());
+    assert_eq!(table["stream_idle_timeout_ms"].as_integer(), Some(900000));
+    set_paused(true);
+    resync_codex_proxy(&state).await.unwrap();
+    assert!(codex_doc().get("model_catalog_json").is_none());
+    assert_eq!(codex_login_on_disk(), login);
+    exit(&state, &app).await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_subscription_does_not_send_a_failed_official_request_to_the_relay() {
+    let _home = Home::new();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    seed_codex("", Some(&chatgpt("ws", "alice")));
+    let _fake = fake_models(
+        vec![official_list(&[("gpt-6.1-sol", 5), ("gpt-6.3-astra", 6)])],
+        CodexKeychainLogin::Missing,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                send.send((headers, body)).unwrap();
+                axum::Json(
+                    json!({"id":"resp_1","object":"response","status":"completed","output":[]}),
+                )
+            },
+        ),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let relay = codex_native(
+        "relay",
+        &base,
+        "",
+        Some(json!({"models":[{"model":"gpt-5.5"},{"model":"gpt-6.1-sol"}]})),
+    );
+    let app = AppType::Codex;
+    let state = state_with(app.clone(), &[relay], "relay").await;
+    enter(&state, &app, false).await.unwrap();
+    let endpoint = format!(
+        "{}/responses",
+        state.proxy_service.build_proxy_urls().await.unwrap().1
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |model: &str| {
+        client
+            .post(&endpoint)
+            .json(&json!({"model":model,"input":"test","stream":false}))
+    };
+    // Missing login must be rejected locally. No external official request.
+    for model in ["ccs--sub/gpt-5.5", "ccs--sub/removed"] {
+        let response = request(model).send().await.unwrap();
+        assert!(!response.status().is_success());
+        assert!(received.try_recv().is_err());
+    }
+    // On a downshift the client compacts with the old model, even though
+    // the thread has already selected [sub]. Use no auth so an official
+    // destination fails locally and never makes a real request.
+    let thread = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let db = rusqlite::Connection::open(
+        crate::codex_config::get_codex_config_dir()
+            .join(crate::codex_state_db::CODEX_STATE_DB_FILENAME),
+    )
+    .unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1,'ccs--sub/gpt-6.3-astra'),(?2,'gpt-6.1-sol')",
+        [&thread, &other],
+    )
+    .unwrap();
+    let prompt = crate::proxy::providers::codex_compaction::COMPACT_PROMPT.replace('\n', "\r\n");
+    let local = json!({"model":"gpt-6.1-sol", "input":[
+        {"role":"user","content":[{"type":"input_text","text":prompt}]}
+    ]});
+    let v2 = json!({"model":"gpt-6.1-sol","input":[{"type":"compaction_trigger"}]});
+    let mut stacked = v2.clone();
+    stacked["model"] = json!("ccs-relay/gpt-6.1-sol");
+    let mut prefixed = v2.clone();
+    prefixed["model"] = json!("ccs--sub/gpt-6.1-sol");
+    for (path, body) in [
+        (endpoint.clone(), &local),
+        (endpoint.clone(), &v2),
+        (endpoint.clone(), &stacked),
+        (endpoint.clone(), &prefixed),
+        (
+            format!("{endpoint}/compact"),
+            &json!({"model":"gpt-6.1-sol","input":[]}),
+        ),
+    ] {
+        let response = client
+            .post(path)
+            .header("session_id", &thread)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["model"], "ccs--sub/gpt-6.1-sol", "{error}");
+        assert!(received.try_recv().is_err());
+    }
+    let mut unavailable = v2.clone();
+    unavailable["model"] = json!("not-in-the-subscription");
+    let response = client
+        .post(&endpoint)
+        .header("thread-id", &thread)
+        .json(&unavailable)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("ccs--sub/not-in-the-subscription"));
+    assert!(received.try_recv().is_err());
+    let mut ordinary = local.clone();
+    ordinary["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"next"}));
+    for (id, body) in [(&thread, &ordinary), (&other, &local)] {
+        let response = client
+            .post(&endpoint)
+            .header("session_id", id)
+            .bearer_auth("client-test")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(received.try_recv().unwrap().1["model"], "gpt-6.1-sol");
+    }
+    let response = request("gpt-5.5")
+        .bearer_auth("client-test")
+        .header("chatgpt-account-id", "ws")
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{:?}", response.status());
+    let (headers, body) = received.try_recv().unwrap();
+    assert_eq!(headers["authorization"], "Bearer sk-relay");
+    assert!(!headers.contains_key("chatgpt-account-id"));
+    assert_eq!(body["model"], "gpt-5.5");
+    task.abort();
+    exit(&state, &app).await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_subscription_unavailable_keeps_api_catalog_without_bundled_guesses() {
+    let _home = Home::new();
+    seed_codex("", Some(&chatgpt("ws", "alice")));
+    let _fake = fake_codex(
+        Some(native_models(&[("gpt-bundled", 0)])),
+        vec![Fetch::Failed("offline".into())],
+        Arc::new(std::sync::Mutex::new(CodexKeychainLogin::Missing)),
+        None,
+    );
+    let state = state_with(AppType::Codex, &codex_stack_rows(), "deepseek").await;
+    enter(&state, &AppType::Codex, false).await.unwrap();
+    assert_eq!(catalog_slugs(), ["deepseek-v4-pro"]);
+    exit(&state, &AppType::Codex).await.unwrap();
+}
+
 /// 写目录那一刻钥匙串没读出来，聚合的模型暂不可用；钥匙串又读得出时缓存里的条目还新，
 /// 后台检查不联网、直接按它重写（不等条目过了新鲜期）。
 #[tokio::test]
@@ -6561,6 +6849,7 @@ async fn codex_official_route_lists_every_official_model_before_the_stacked_ones
     );
     let catalog = codex_catalog();
     let sol = &catalog["models"][0];
+    assert!(sol["display_name"].as_str().unwrap().starts_with("[sub] "));
     // 原生字段保留，旧的指令字段补上。
     assert_eq!(sol["comp_hash"], "3000");
     assert_eq!(sol["base_instructions"], "T");
@@ -6856,7 +7145,8 @@ async fn codex_switching_back_to_official_uses_the_login_it_will_restore() {
     assert!(!codex_auth_path().exists());
     set_codex_member(&state, "deepseek", true).await;
     enter(&state, &AppType::Codex, true).await.expect("enter");
-    assert!(fake.calls.lock().unwrap().is_empty(), "third-party route");
+    assert_eq!(fake.calls.lock().unwrap()[0].0, "ws|sub:alice");
+    assert!(catalog_slugs().contains(&"ccs--sub/gpt-6-sol".to_string()));
 
     // 换路由到官方卡：auth.json 会从暂存还回 alice，列表按 alice 取。
     let official = crate::database::CODEX_OFFICIAL_PROVIDER_ID;

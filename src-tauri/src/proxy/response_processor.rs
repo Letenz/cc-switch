@@ -85,6 +85,18 @@ pub(crate) async fn read_decoded_body(
     tag: &str,
     body_timeout: Duration,
 ) -> Result<(HeaderMap, http::StatusCode, Bytes), ProxyError> {
+    let (headers, status, body, _) = read_buffered_body(response, tag, body_timeout, false).await?;
+    Ok((headers, status, body))
+}
+
+/// A subscription client negotiated the encoding itself. Decode for local usage
+/// accounting but keep the original representation and entity headers for it.
+async fn read_buffered_body(
+    response: ProxyResponse,
+    tag: &str,
+    body_timeout: Duration,
+    preserve_encoding: bool,
+) -> Result<(HeaderMap, http::StatusCode, Bytes, Option<Bytes>), ProxyError> {
     let mut headers = response.headers().clone();
     let status = response.status();
     let bytes_future = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES);
@@ -131,11 +143,13 @@ pub(crate) async fn read_decoded_body(
         }
     }
 
-    if decoded {
+    if decoded && preserve_encoding {
+        return Ok((headers, status, body_bytes, Some(raw_bytes)));
+    } else if decoded {
         strip_entity_headers_for_rebuilt_body(&mut headers);
     }
 
-    Ok((headers, status, body_bytes))
+    Ok((headers, status, body_bytes, None))
 }
 
 // ============================================================================
@@ -255,8 +269,8 @@ pub async fn handle_non_streaming(
         } else {
             Duration::ZERO
         };
-    let (mut response_headers, status, body_bytes) =
-        read_decoded_body(response, ctx.tag, body_timeout).await?;
+    let (mut response_headers, status, body_bytes, encoded) =
+        read_buffered_body(response, ctx.tag, body_timeout, ctx.is_codex_subscription()).await?;
     if terminal_hook.is_some()
         && status.is_success()
         && terminal_json_response_succeeded(&body_bytes)
@@ -351,7 +365,7 @@ pub async fn handle_non_streaming(
 
     // Claude /v1/messages 透传：在 usage 解析之后把响应 model 写回客户端请求模型，
     // 避免 Claude Code 因 message.model 与本轮请求 model 不一致而剥离带 signature 的 thinking。
-    let mut body_bytes = body_bytes;
+    let mut body_bytes = encoded.unwrap_or(body_bytes);
     if status.is_success() && get_content_encoding(&response_headers).is_none() {
         if let Some(client_model) =
             super::model_mapper::force_response_model_for_request(&ctx.app_type, &ctx.request_model)

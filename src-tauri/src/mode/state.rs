@@ -67,6 +67,15 @@ pub struct Contract {
     /// 被编辑过，不能到时再按行重新计算。
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub exclusive: Map<String, Value>,
+    /// Only aliases published for the active Codex login can select the subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_subscription: Option<CodexSubscription>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexSubscription {
+    pub login_digest: String,
+    pub models: Vec<String>,
 }
 
 /// 一个应用的模式状态。

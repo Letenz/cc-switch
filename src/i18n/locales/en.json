@@ -4831,7 +4831,7 @@
       "routeTo": "Route to",
       "stackDefault": "Default provider",
       "officialOption": "{{name}} (official)",
-      "stackOfficialNote": "If you use an official subscription, set the official account as the default provider.",
+      "stackOfficialNote": "When signed in to ChatGPT, [sub] models in Codex use your subscription. Other models use their third-party providers.",
       "routeNoteFile": "Rewrites the address and key in {{file}}. The real key stays in CC Switch; other settings are untouched.",
       "routeNoteSwitch": "Changing providers later on the Routing tab won't rewrite the config file.",
       "agyRouteNoteSwitch": "Switching later to a provider with the same protocol won't rewrite the config file; the next request goes to the new provider. The Antigravity desktop app needs a restart to show the new model list.",

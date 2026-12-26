@@ -4831,7 +4831,7 @@
       "routeTo": "Routing zu",
       "stackDefault": "Standardanbieter",
       "officialOption": "{{name}} (offiziell)",
-      "stackOfficialNote": "Wenn Sie ein offizielles Abonnement nutzen, legen Sie das offizielle Konto als Standardanbieter fest.",
+      "stackOfficialNote": "Wenn Sie bei ChatGPT angemeldet sind, nutzen [sub]-Modelle in Codex Ihr Abonnement. Andere Modelle verwenden ihre jeweiligen Drittanbieter.",
       "routeNoteFile": "Schreibt Adresse und Schlüssel in {{file}} um. Der echte Schlüssel bleibt in CC Switch; andere Einstellungen bleiben unberührt.",
       "routeNoteSwitch": "Ein späterer Anbieterwechsel im Tab „Routing“ schreibt die Konfigurationsdatei nicht um.",
       "agyRouteNoteSwitch": "Ein späterer Wechsel zu einem Anbieter mit demselben Protokoll schreibt die Konfigurationsdatei nicht um; die nächste Anfrage geht an den neuen Anbieter. Die Antigravity-Desktop-App muss neu gestartet werden, um die neue Modellliste anzuzeigen.",

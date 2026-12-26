@@ -49,6 +49,40 @@ pub(crate) fn codex_state_db_paths(config_dir: &Path, config_text: &str) -> Vec<
     paths
 }
 
+/// Codex may compact with the previous model before it starts the selected
+/// model's turn. Read only the selected model of this exact thread, never the
+/// most recent thread or the global model preference.
+pub(crate) fn thread_model(
+    config_dir: &Path,
+    config_text: &str,
+    thread_id: &str,
+) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    for path in codex_state_db_paths(config_dir, config_text)
+        .into_iter()
+        .rev()
+    {
+        if !codex_state_db_is_lockable(&path) || !path.is_file() {
+            continue;
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        db.busy_timeout(std::time::Duration::from_millis(100))
+            .ok()?;
+        let row = db
+            .query_row(
+                "SELECT model FROM threads WHERE id = ?1",
+                [thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()?;
+        if let Some(model) = row {
+            return model;
+        }
+    }
+    None
+}
+
 /// How many threads the state DBs record under `provider_id`.
 ///
 /// `None` when no state DB could be read at all (none on disk, all on WSL

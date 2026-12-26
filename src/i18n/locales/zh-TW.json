@@ -4831,7 +4831,7 @@
       "routeTo": "路由到",
       "stackDefault": "預設供應商",
       "officialOption": "{{name}}（官方）",
-      "stackOfficialNote": "如果你在用官方訂閱，請把官方帳號設為預設供應商。",
+      "stackOfficialNote": "已登入 ChatGPT 時，Codex 清單中的 [sub] 模型使用官方訂閱，其餘模型依第三方供應商路由。",
       "routeNoteFile": "會改寫 {{file}} 裡的位址和金鑰；真實金鑰留在 CC Switch 裡，其他設定不動。",
       "routeNoteSwitch": "之後在「路由」分頁裡換供應商，不再改寫設定檔。",
       "agyRouteNoteSwitch": "之後換同協定的供應商不再改寫設定檔，下一個請求就換家；Antigravity 桌面版要重新啟動才能看到新的模型清單。",
