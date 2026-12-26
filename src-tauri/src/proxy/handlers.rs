@@ -232,12 +232,13 @@ fn claude_model_discovery(state: &ProxyState) -> Value {
 /// 不解码。普通模型名不读任何状态，路由请求的路径不变。
 ///
 /// `Err` 是在进入路由之前就拒绝的请求，直接返回给客户端（装箱：`Response` 太大）。
-fn resolve_stack_target(
+async fn resolve_stack_target(
     state: &ProxyState,
     app_type: &AppType,
     body: &mut Value,
 ) -> Result<Option<crate::mode::stack::StackTarget>, Box<axum::response::Response>> {
-    use crate::mode::stack::{self, Decoded, Resolved};
+    use crate::mode::stack::{self, Decoded, Resolved, StackMiss};
+    use tauri::Manager;
 
     let Some(model) = body.get("model").and_then(Value::as_str) else {
         return Ok(None);
@@ -246,13 +247,27 @@ fn resolve_stack_target(
         return Ok(None);
     }
     let model = model.to_string();
-    let resolved = stack::resolve(
-        &state.db,
-        &crate::live::engine::DeviceStore::for_device(),
-        app_type,
-        &model,
-    )
-    .map_err(|error| Box::new(ProxyError::DatabaseError(error.to_string()).into_response()))?;
+    let store = crate::live::engine::DeviceStore::for_device();
+    let mut resolved = stack::resolve(&state.db, &store, app_type, &model)
+        .map_err(|error| Box::new(ProxyError::DatabaseError(error.to_string()).into_response()))?;
+    if *app_type == AppType::Codex
+        && matches!(resolved, Resolved::Miss(StackMiss::SubscriptionUnavailable))
+    {
+        let app_state = state
+            .app_handle
+            .as_ref()
+            .and_then(|handle| handle.try_state::<crate::store::AppState>())
+            .map(|managed| managed.inner().clone())
+            .or_else(crate::services::provider::codex_official_models::current_app_state);
+        if let Some(app_state) = app_state {
+            if crate::mode::controller::resync_codex_subscription_on_miss(&app_state).await {
+                resolved =
+                    stack::resolve(&state.db, &store, app_type, &model).map_err(|error| {
+                        Box::new(ProxyError::DatabaseError(error.to_string()).into_response())
+                    })?;
+            }
+        }
+    }
     match resolved {
         Resolved::Plain => Ok(None),
         Resolved::Hit(target) => {
@@ -381,7 +396,7 @@ async fn handle_messages_for_app(
     let body_bytes = read_request_body_limited(body, MAX_REQUEST_BODY_BYTES).await?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
-    let stack = match resolve_stack_target(&state, &app_type, &mut body) {
+    let stack = match resolve_stack_target(&state, &app_type, &mut body).await {
         Ok(stack) => stack,
         Err(rejected) => return Ok(*rejected),
     };
@@ -1156,7 +1171,7 @@ pub async fn handle_chat_completions(
     let body_bytes = decode_codex_request_body(&mut headers, &mut extensions, body_bytes)?;
     let mut body: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
-    let stack = match resolve_stack_target(&state, &AppType::Codex, &mut body) {
+    let stack = match resolve_stack_target(&state, &AppType::Codex, &mut body).await {
         Ok(stack) => stack,
         Err(rejected) => return Ok(*rejected),
     };
@@ -1348,7 +1363,7 @@ async fn handle_responses_for_app(
     if app_type == AppType::Codex {
         apply_subscription_compaction_target(responses_endpoint, &headers, &mut body).await;
     }
-    let stack = match resolve_stack_target(&state, &app_type, &mut body) {
+    let stack = match resolve_stack_target(&state, &app_type, &mut body).await {
         Ok(stack) => stack,
         Err(rejected) => return Ok(*rejected),
     };
@@ -1653,7 +1668,7 @@ async fn handle_codex_standalone_passthrough(
         .map_err(|e| ProxyError::InvalidRequest(format!("Failed to parse request body: {e}")))?;
 
     let stack = if canonical_endpoint == "/alpha/search" {
-        match resolve_stack_target(&state, &AppType::Codex, &mut body) {
+        match resolve_stack_target(&state, &AppType::Codex, &mut body).await {
             Ok(stack) => stack,
             Err(rejected) => return Ok(*rejected),
         }

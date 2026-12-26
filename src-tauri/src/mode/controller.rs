@@ -1806,6 +1806,71 @@ pub async fn check_codex_official_models(state: &AppState) {
     resync_codex_if_behind(state).await;
 }
 
+/// 代理收到 `[sub]` 请求但本地发布名单没命中时，按需检查登录/套餐或缓存是否已变化。
+///
+/// 续费恢复或切换账号后，不必等 15 分钟后台检查即可同步新的官方模型清单。
+/// 登录身份没变且缓存仍在有效期内时不发起网络请求。
+pub async fn resync_codex_subscription_on_miss(state: &AppState) -> bool {
+    type SubscriptionMissFailure = Option<(Option<String>, std::time::Instant)>;
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<SubscriptionMissFailure>> =
+        std::sync::OnceLock::new();
+    const FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+
+    if crate::settings::codex_proxy_without_official_login() {
+        return false;
+    }
+
+    let mutex = LOCK.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut last_failure = mutex.lock().await;
+
+    let inspect = |state: AppState| async move {
+        codex_direct::off_runtime(move || -> Option<(Option<String>, bool)> {
+            let app = AppType::Codex;
+            let (mode, route) = attached_route(&state, &app).ok()??;
+            if codex_direct::is_official(&route) {
+                return None;
+            }
+            let published = mode
+                .contract
+                .as_ref()
+                .and_then(|c| c.codex_subscription.as_ref())
+                .map(|sub| sub.login_digest.clone());
+            let login = codex_official_login_now(&state, &app).ok()?;
+            let current = login
+                .as_ref()
+                .map(codex_official_models::OfficialLogin::digest);
+            let needs_sync = published != current
+                || login
+                    .as_ref()
+                    .is_some_and(|l| codex_official_models::needs_refresh(l).is_some());
+            Some((current, needs_sync))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
+    let Some((current_digest, true)) = inspect(state.clone()).await else {
+        return false;
+    };
+    if let Some((failed_digest, at)) = last_failure.as_ref() {
+        if *failed_digest == current_digest && at.elapsed() < FAILURE_COOLDOWN {
+            return false;
+        }
+    }
+
+    log::info!("[Codex] 检测到官方登录或模型缓存已变化，正在按需刷新订阅模型列表");
+    check_codex_official_models(state).await;
+
+    let still_needs_sync = matches!(inspect(state.clone()).await, Some((_, true)));
+    if still_needs_sync {
+        *last_failure = Some((current_digest, std::time::Instant::now()));
+    } else {
+        *last_failure = None;
+    }
+    true
+}
+
 /// 预测登录可能读钥匙串、刷新要跑子进程和联网：整个放到阻塞线程池里。
 async fn refresh_codex_official_models(state: &AppState) {
     let state = state.clone();

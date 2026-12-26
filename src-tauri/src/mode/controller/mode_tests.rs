@@ -6757,6 +6757,134 @@ async fn codex_subscription_does_not_send_a_failed_official_request_to_the_relay
 
 #[tokio::test]
 #[serial]
+async fn codex_subscription_recovers_immediately_when_plan_upgrades_from_free_to_pro() {
+    let _home = Home::new();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let login_with_plan = |plan: &str| {
+        let mut auth = chatgpt("ws", "alice");
+        let jwt = crate::codex_config::test_codex_jwt_with_plan("alice", plan);
+        auth["tokens"]["access_token"] = json!(jwt);
+        auth["tokens"]["id_token"] = json!(jwt);
+        auth
+    };
+    seed_codex("", Some(&login_with_plan("free")));
+    let fake = fake_models(
+        vec![
+            Fetch::Models {
+                models: native_models(&[("gpt-6-luna", 1)]),
+                etag: Some("\"etag-free\"".to_string()),
+            },
+            Fetch::Models {
+                models: native_models(&[("gpt-6-luna", 1), ("gpt-6.3-astra", 2)]),
+                etag: Some("\"etag-pro\"".to_string()),
+            },
+        ],
+        CodexKeychainLogin::Missing,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+            send.send(body).unwrap();
+            axum::Json(json!({"id":"resp_1","object":"response","status":"completed","output":[]}))
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let relay = codex_native(
+        "relay",
+        &base,
+        "",
+        Some(json!({"models":[{"model":"gpt-6.3-astra"}]})),
+    );
+    let app = AppType::Codex;
+    let state = state_with(app.clone(), &[relay], "relay").await;
+    let _bound = official_models::bind_app_state(state.clone());
+    enter(&state, &app, false).await.unwrap();
+    assert_eq!(catalog_slugs(), ["gpt-6.3-astra", "ccs--sub/gpt-6-luna"]);
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+    let endpoint = format!(
+        "{}/responses",
+        state.proxy_service.build_proxy_urls().await.unwrap().1
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |model: &str| {
+        client
+            .post(&endpoint)
+            .json(&json!({"model": model, "input": "test", "stream": false}))
+    };
+
+    // Still on free: rejected locally without an unnecessary refetch.
+    let res = post("ccs--sub/gpt-6.3-astra").send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "model_not_found");
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+    assert!(received.try_recv().is_err());
+
+    // Account renews from free to pro on disk; clock does not even advance.
+    fs::write(
+        codex_auth_path(),
+        serde_json::to_vec(&login_with_plan("pro")).unwrap(),
+    )
+    .unwrap();
+
+    // First request immediately detects the plan change, refreshes without free's etag,
+    // updates the catalog, and resolves to the official route (failing later only because
+    // this test request omitted an Authorization header, never reaching the relay).
+    let res = post("ccs--sub/gpt-6.3-astra").send().await.unwrap();
+    let err: Value = res.json().await.unwrap();
+    assert_ne!(err["error"]["code"], "model_not_found", "{err}");
+    assert!(received.try_recv().is_err());
+    assert_eq!(
+        catalog_slugs(),
+        [
+            "gpt-6.3-astra",
+            "ccs--sub/gpt-6-luna",
+            "ccs--sub/gpt-6.3-astra"
+        ]
+    );
+    let calls = fake.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1],
+        (
+            "ws|sub:alice|plan:pro".to_string(),
+            "0.158.0".to_string(),
+            None
+        )
+    );
+    let resolved = stack::resolve(
+        &state.db,
+        &DeviceStore::for_device(),
+        &app,
+        "ccs--sub/gpt-6.3-astra",
+    )
+    .unwrap();
+    assert!(matches!(resolved, stack::Resolved::Hit(hit) if hit.upstream_model == "gpt-6.3-astra"));
+
+    // An unknown model on the unchanged pro login must NOT trigger another fetch.
+    let res = post("ccs--sub/invented").send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(fake.calls.lock().unwrap().len(), 2);
+
+    // Pausing official login blocks [sub] without triggering a fetch.
+    let mut settings = crate::settings::get_settings();
+    settings.codex_proxy_without_official_login = true;
+    crate::settings::update_settings(settings).unwrap();
+    let res = post("ccs--sub/gpt-6.3-astra").send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(fake.calls.lock().unwrap().len(), 2);
+
+    task.abort();
+    exit(&state, &app).await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
 async fn codex_subscription_unavailable_keeps_api_catalog_without_bundled_guesses() {
     let _home = Home::new();
     seed_codex("", Some(&chatgpt("ws", "alice")));

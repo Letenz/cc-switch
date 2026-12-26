@@ -46,9 +46,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::codex_config::{
-    codex_bundled_models_loaded, codex_desktop_cli_versions, extract_codex_auth_user_identity,
-    get_codex_config_dir, load_codex_bundled_models, normalize_codex_native_rows,
-    read_codex_config_text, replace_codex_bundled_models, CodexBundledModelsError,
+    codex_bundled_models_loaded, codex_desktop_cli_versions, extract_codex_auth_plan_type,
+    extract_codex_auth_user_identity, get_codex_config_dir, load_codex_bundled_models,
+    normalize_codex_native_rows, read_codex_config_text, replace_codex_bundled_models,
+    CodexBundledModelsError,
 };
 use crate::codex_state_db::{codex_state_db_is_lockable, codex_state_db_paths};
 use crate::database::Database;
@@ -117,8 +118,12 @@ impl OfficialLogin {
             .filter(|id| !id.is_empty())
             .ok_or(incomplete)?;
         let user = extract_codex_auth_user_identity(auth).ok_or(incomplete)?;
+        let identity = match extract_codex_auth_plan_type(auth) {
+            Some(plan) => format!("{account_id}|{user}|plan:{plan}"),
+            None => format!("{account_id}|{user}"),
+        };
         Ok(Self {
-            identity: format!("{account_id}|{user}"),
+            identity,
             access_token,
             account_id,
             stale,
@@ -853,7 +858,7 @@ pub(crate) async fn reload_bundled() {
 /// 刚在应用页升级了 Codex：后台重读自带列表，变了就补写目录。后台检查还没开始时（CC Switch
 /// 正在启动）不做，启动后本来就要读一次。
 pub(crate) fn recheck_bundled_after_upgrade() {
-    let Some(state) = state_slot().get().cloned() else {
+    let Some(state) = current_app_state() else {
         return;
     };
     tauri::async_runtime::spawn(async move {
@@ -871,9 +876,31 @@ fn spawn_refresh(login: OfficialLogin, version: String) {
     });
 }
 
-fn state_slot() -> &'static OnceLock<crate::store::AppState> {
-    static SLOT: OnceLock<crate::store::AppState> = OnceLock::new();
-    &SLOT
+fn state_slot() -> &'static Mutex<Option<crate::store::AppState>> {
+    static SLOT: OnceLock<Mutex<Option<crate::store::AppState>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn current_app_state() -> Option<crate::store::AppState> {
+    state_slot().lock_recover().clone()
+}
+
+#[cfg(test)]
+pub(crate) struct AppStateGuard {
+    previous: Option<crate::store::AppState>,
+}
+
+#[cfg(test)]
+impl Drop for AppStateGuard {
+    fn drop(&mut self) {
+        *state_slot().lock_recover() = self.previous.take();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bind_app_state(state: crate::store::AppState) -> AppStateGuard {
+    let previous = state_slot().lock_recover().replace(state);
+    AppStateGuard { previous }
 }
 
 /// 刷新存进了变化的列表，客户端文件还没按它重写成功。只记在进程里：CC Switch 重启时
@@ -893,7 +920,7 @@ pub(crate) fn take_client_behind() -> bool {
 /// 列表变了：按新列表重算契约，变了就重写目录（用户重启 Codex 后看到新模型）。后台检查
 /// 还没开始时（CC Switch 正在启动）先不写，标记留给第一次检查。
 pub(crate) fn after_refresh() {
-    let Some(state) = state_slot().get().cloned() else {
+    let Some(state) = current_app_state() else {
         return;
     };
     tauri::async_runtime::spawn(async move {
@@ -904,7 +931,7 @@ pub(crate) fn after_refresh() {
 /// CC Switch 启动时开始后台检查：先查一次，之后每 15 分钟一次。不是「每 1 小时」的
 /// 定时器：从进程启动开始计时的话，每次只运行几小时的用户永远等不到刷新。
 pub(crate) fn start_background_checks(state: crate::store::AppState) {
-    let _ = state_slot().set(state.clone());
+    *state_slot().lock_recover() = Some(state.clone());
     // 直连启动时不写客户端文件，CC Switch 没开的时候 Codex 可能升级过：第一次检查对一遍目录。
     // 代理模式不用，启动接上时刚重写过。
     if !crate::mode::current::is_proxy(&crate::app_config::AppType::Codex) {
@@ -1711,5 +1738,62 @@ mod tests {
         install(Some("0.158.0"), Vec::new(), None);
         let login = OfficialLogin::of(&login("ws", "alice")).unwrap();
         assert_eq!(rows_for_switch(&Ok(login.clone())), NativeRows::Unavailable);
+    }
+
+    #[test]
+    #[serial]
+    fn plan_change_on_the_same_account_uses_a_separate_cache_entry() {
+        let _scope = Scope::new();
+        let login_with_plan = |plan: &str| {
+            let mut auth = login("ws", "alice");
+            auth["tokens"]["access_token"] =
+                json!(crate::codex_config::test_codex_jwt_with_plan("alice", plan));
+            auth["tokens"]["id_token"] =
+                json!(crate::codex_config::test_codex_jwt_with_plan("alice", plan));
+            OfficialLogin::of(&auth).unwrap()
+        };
+        let free = login_with_plan("free");
+        let pro = login_with_plan("PRO");
+        assert_eq!(free.identity, "ws|sub:alice|plan:free");
+        assert_eq!(pro.identity, "ws|sub:alice|plan:pro");
+        assert_ne!(free.digest(), pro.digest());
+
+        let setup = install(
+            Some("0.158.0"),
+            vec![
+                Fetch::Models {
+                    models: models(&["gpt-6-luna"]),
+                    etag: Some("\"etag-free\"".to_string()),
+                },
+                Fetch::Models {
+                    models: models(&["gpt-6-luna", "gpt-6.3-astra"]),
+                    etag: Some("\"etag-pro\"".to_string()),
+                },
+            ],
+            None,
+        );
+
+        assert_eq!(
+            slugs(&subscription_rows(&free).unwrap()),
+            vec!["gpt-6-luna"]
+        );
+        assert_eq!(needs_refresh(&free), None);
+        assert_eq!(needs_refresh(&pro), Some("0.158.0".to_string()));
+        assert_eq!(
+            slugs(&subscription_rows(&pro).unwrap()),
+            vec!["gpt-6-luna", "gpt-6.3-astra"]
+        );
+        let calls = setup.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            (
+                "ws|sub:alice|plan:pro".to_string(),
+                "0.158.0".to_string(),
+                None
+            )
+        );
+        assert_eq!(cache_fetched_at("ws|sub:alice|plan:free"), Some(T0));
+        assert_eq!(cache_fetched_at("ws|sub:alice|plan:pro"), Some(T0));
     }
 }

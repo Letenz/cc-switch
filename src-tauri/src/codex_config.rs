@@ -400,8 +400,8 @@ pub(crate) fn extract_codex_id_token_user_identity(id_token: &str) -> Option<Str
     extract_codex_id_token_subject(id_token).map(|subject| format!("sub:{subject}"))
 }
 
-pub(crate) fn extract_codex_id_token_subject(id_token: &str) -> Option<String> {
-    let mut segments = id_token.split('.');
+fn decode_codex_jwt_claims(token: &str) -> Option<Value> {
+    let mut segments = token.split('.');
     let header = segments.next()?;
     let payload = segments.next()?;
     segments.next()?;
@@ -410,7 +410,7 @@ pub(crate) fn extract_codex_id_token_subject(id_token: &str) -> Option<String> {
     }
 
     let header: Value = URL_SAFE_NO_PAD
-        .decode(header)
+        .decode(header.trim_end_matches('='))
         .ok()
         .and_then(|decoded| serde_json::from_slice(&decoded).ok())?;
     header
@@ -419,10 +419,14 @@ pub(crate) fn extract_codex_id_token_subject(id_token: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())?;
 
-    let claims: Value = URL_SAFE_NO_PAD
-        .decode(payload)
+    URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
         .ok()
-        .and_then(|decoded| serde_json::from_slice(&decoded).ok())?;
+        .and_then(|decoded| serde_json::from_slice(&decoded).ok())
+}
+
+pub(crate) fn extract_codex_id_token_subject(id_token: &str) -> Option<String> {
+    let claims = decode_codex_jwt_claims(id_token)?;
     claims
         .get("sub")
         .and_then(Value::as_str)
@@ -431,10 +435,45 @@ pub(crate) fn extract_codex_id_token_subject(id_token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// 从原生 auth.json 的 access_token 或 id_token 提取 ChatGPT 套餐类型（如 free / plus / pro）。
+///
+/// 同一账号到期降级或续费升级时，account_id 和 sub 不变，但官方可用模型列表会随之变化。
+pub(crate) fn extract_codex_auth_plan_type(auth: &Value) -> Option<String> {
+    ["/tokens/access_token", "/tokens/id_token"]
+        .into_iter()
+        .filter_map(|ptr| auth.pointer(ptr).and_then(Value::as_str))
+        .find_map(extract_codex_jwt_plan_type)
+}
+
+pub(crate) fn extract_codex_jwt_plan_type(token: &str) -> Option<String> {
+    let claims = decode_codex_jwt_claims(token)?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_plan_type"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
 #[cfg(test)]
 pub(crate) fn test_codex_id_token(subject: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
     let payload = URL_SAFE_NO_PAD.encode(json!({ "sub": subject }).to_string());
+    format!("{header}.{payload}.")
+}
+
+#[cfg(test)]
+pub(crate) fn test_codex_jwt_with_plan(subject: &str, plan_type: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(
+        json!({
+            "sub": subject,
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": plan_type
+            }
+        })
+        .to_string(),
+    );
     format!("{header}.{payload}.")
 }
 
