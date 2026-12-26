@@ -48,6 +48,51 @@ vi.mock("@/components/JsonEditor", () => ({
 }));
 
 describe("Common config modals", () => {
+  it("syncs stream retry controls with TOML and restores the count after toggling", () => {
+    const onConfigChange = vi.fn();
+    render(
+      <CodexConfigEditor
+        authValue="{}"
+        configValue={
+          'model_provider = "custom"\n[model_providers.custom]\nstream_max_retries = 12'
+        }
+        onAuthChange={vi.fn()}
+        onConfigChange={onConfigChange}
+        authError=""
+        configError=""
+      />,
+    );
+    const toggle = screen.getByRole("checkbox", {
+      name: "codexConfig.autoReconnect",
+    });
+    const count = screen.getByRole("spinbutton", {
+      name: "codexConfig.reconnectAttempts",
+    });
+    expect(toggle).toBeChecked();
+    expect(count).toHaveValue(12);
+    fireEvent.click(toggle);
+    expect(count).toBeDisabled();
+    expect(onConfigChange).toHaveBeenLastCalledWith(
+      expect.stringContaining("stream_max_retries = 0"),
+    );
+    fireEvent.click(toggle);
+    expect(count).toHaveValue(12);
+    expect(count).toBeEnabled();
+    fireEvent.change(count, { target: { value: "" } });
+    fireEvent.change(count, { target: { value: "9" } });
+    expect(onConfigChange).toHaveBeenLastCalledWith(
+      expect.stringContaining("stream_max_retries = 9"),
+    );
+    fireEvent.change(screen.getAllByLabelText("mock-editor")[1], {
+      target: {
+        value:
+          'model_provider = "custom"\n[model_providers.custom]\nstream_max_retries = 0',
+      },
+    });
+    expect(toggle).not.toBeChecked();
+    expect(count).toBeDisabled();
+  });
+
   it("shows no Codex common config snippet and lists fields that do not follow the provider", () => {
     render(
       <CodexConfigEditor

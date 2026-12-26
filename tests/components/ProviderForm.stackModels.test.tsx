@@ -338,6 +338,28 @@ describe("ProviderForm Stack layout (Codex)", () => {
     settingsState.enableStackMode = true;
   });
 
+  it.each([8, 13, 0])(
+    "saves a native stream retry limit of %i from the simplified form",
+    async (count) => {
+      const onSubmit = vi.fn();
+      renderForm("codex", onSubmit, { modeView: "stack" });
+      const limit = screen.getByRole("spinbutton", {
+        name: "codexConfig.reconnectAttempts",
+      });
+      expect(limit).toHaveValue(8);
+      if (!count) {
+        fireEvent.click(
+          screen.getByRole("checkbox", { name: "codexConfig.autoReconnect" }),
+        );
+      } else if (count !== 8) {
+        fireEvent.change(limit, { target: { value: String(count) } });
+      }
+      const saved = await save(onSubmit);
+      expect(saved.settings.config).toContain(`stream_max_retries = ${count}`);
+      expect(saved.settings.config).not.toContain("request_max_retries");
+    },
+  );
+
   it("简化面板：模型列表在外面，没有配置编辑器；列表为空时显示要发布的默认模型", () => {
     renderForm("codex", vi.fn());
 

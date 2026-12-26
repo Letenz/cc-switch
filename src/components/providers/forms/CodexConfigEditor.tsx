@@ -10,7 +10,7 @@ interface CodexConfigEditorProps {
 
   providerName?: string;
 
-  showRemoteCompaction?: boolean;
+  showCustomProviderOptions?: boolean;
 
   isProxyTakeover?: boolean;
 
@@ -32,7 +32,7 @@ const CodexConfigEditor: React.FC<CodexConfigEditorProps> = ({
   authValue,
   configValue,
   providerName,
-  showRemoteCompaction,
+  showCustomProviderOptions,
   isProxyTakeover = false,
   onAuthChange,
   onConfigChange,
@@ -67,7 +67,7 @@ const CodexConfigEditor: React.FC<CodexConfigEditorProps> = ({
         value={configValue}
         onChange={onConfigChange}
         providerName={providerName}
-        showRemoteCompaction={showRemoteCompaction}
+        showCustomProviderOptions={showCustomProviderOptions}
         configError={configError}
         isProxyTakeover={isProxyTakeover}
         inactiveFields={inactiveFields}

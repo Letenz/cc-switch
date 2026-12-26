@@ -101,12 +101,14 @@ import {
 import {
   codexApiFormatFromWireApi,
   extractCodexWireApi,
+  setCodexStreamRetries,
   setCodexWireApi,
   extractCodexModelName,
   setCodexModelName as setCodexModelNameInConfig,
 } from "@/utils/codexConfigUtils";
 import { getCodexCustomTemplate } from "@/config/codexTemplates";
 import CodexConfigEditor from "./CodexConfigEditor";
+import { CodexStreamRetries } from "./CodexStreamRetries";
 import { CommonConfigEditor } from "./CommonConfigEditor";
 import GeminiConfigEditor from "./GeminiConfigEditor";
 import JsonEditor from "@/components/JsonEditor";
@@ -2108,7 +2110,9 @@ function ProviderFormFull({
         const codexConfigForSave = codexConfig ?? "";
         let normalizedCodexConfig =
           category !== "official" && codexConfigForSave.trim()
-            ? setCodexWireApi(codexConfigForSave, "responses")
+            ? setCodexStreamRetries(
+                setCodexWireApi(codexConfigForSave, "responses"),
+              )
             : codexConfigForSave;
         // 模型映射与「路由接管」解耦：对所有非官方供应商，填了就持久化
         //（Chat 生成兼容路由、原生 Responses 生成 model-catalogs.json），
@@ -3171,6 +3175,12 @@ function ProviderFormFull({
                 variant={useStackLayout ? "stack" : "classic"}
                 directModeFormatNotice={directModeFormatNotice}
               />
+              {useStackLayout && (
+                <CodexStreamRetries
+                  config={codexConfig}
+                  onChange={handleCodexConfigChange}
+                />
+              )}
               {isCodexOfficialProvider && (
                 <OfficialAccountManagedInfo
                   authProvider="codex_oauth"
@@ -3435,7 +3445,9 @@ function ProviderFormFull({
                 control={form.control}
                 authValue={codexAuth}
                 configValue={codexConfig}
-                showRemoteCompaction={category !== "official"}
+                showCustomProviderOptions={
+                  category !== "official" && !isCodexOfficialProvider
+                }
                 isProxyTakeover={isProxyTakeover}
                 onAuthChange={setCodexAuth}
                 onConfigChange={handleCodexConfigChange}

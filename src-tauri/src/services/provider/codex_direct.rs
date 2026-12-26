@@ -776,6 +776,20 @@ pub(crate) fn plan(
         }
     };
 
+    // Codex owns stream recovery. Only apply the default to custom provider
+    // tables, after choosing the route so it cannot change the session group.
+    // An explicit zero disables reconnects and must survive a switch.
+    if matches!(
+        projection.as_ref().map(|p| &p.route),
+        Some(Route::Custom { .. })
+    ) {
+        if let RouteWrite::Custom(table) | RouteWrite::Own { table, .. } = &mut route {
+            table
+                .entry("stream_max_retries")
+                .or_insert(toml_edit::value(DEFAULT_STREAM_MAX_RETRIES));
+        }
+    }
+
     let stack = match target {
         Target::Proxy { stack, .. } => *stack,
         Target::Direct(_) => &[],
@@ -1001,6 +1015,8 @@ pub(crate) fn settings_without_row_catalog(route: &Provider) -> Option<Value> {
         .insert("config".to_string(), Value::String(text));
     Some(settings)
 }
+
+const DEFAULT_STREAM_MAX_RETRIES: i64 = 8;
 
 /// 代理契约的路由表从行的路由表照搬的客户端键：Codex 自己的重试和流空闲超时。
 pub(super) const PROXY_KEPT_CLIENT_KEYS: &[&str] = &[

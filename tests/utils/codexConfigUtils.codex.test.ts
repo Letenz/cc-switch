@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parse as parseToml } from "smol-toml";
 import {
+  codexStreamRetries,
   extractCodexAgentsMaxThreads,
   extractCodexAgentsString,
   extractCodexBaseUrl,
@@ -13,9 +14,70 @@ import {
   setCodexAgentsString,
   setCodexBaseUrl,
   setCodexModelName,
+  setCodexStreamRetries,
   setCodexTopLevelInt,
   updateCodexExperimentalBearerToken,
 } from "@/utils/codexConfigUtils";
+
+describe("Codex client reconnects", () => {
+  const config = [
+    'model_provider = "my.relay"',
+    "[model_providers.other]",
+    "stream_max_retries = 3",
+    '[ model_providers . "my.relay" ] # selected',
+    'name = "Relay"',
+    "request_max_retries = 4",
+    "stream_idle_timeout_ms = 600000",
+    'notes = """',
+    "stream_max_retries = 42",
+    '"""',
+    "",
+    '[model_providers."my.relay".http_headers]',
+    'X-Test = "ok"',
+    "",
+  ].join("\n");
+
+  it("writes the default to the active table without changing nested settings or other providers", () => {
+    expect(codexStreamRetries(config)).toBe(8);
+    const updated = setCodexStreamRetries(config);
+    expect(updated).toBe(
+      config.replace('"""\n\n[', '"""\nstream_max_retries = 8\n\n['),
+    );
+    const parsed = parseToml(config) as any;
+    parsed.model_providers["my.relay"].stream_max_retries = 8;
+    expect(parseToml(updated)).toEqual(parsed);
+    expect(setCodexStreamRetries(updated)).toBe(updated);
+  });
+
+  it("retains an explicit zero, custom values, quotes and comments", () => {
+    const source = config.replace(
+      'name = "Relay"',
+      '  "stream_max_retries" = 0x0c  # retry',
+    );
+    expect(codexStreamRetries(source)).toBe(12);
+    expect(setCodexStreamRetries(source)).toBe(source);
+    const off = setCodexStreamRetries(source, 0);
+    expect(off).toBe(source.replace("0x0c", "0"));
+    expect(codexStreamRetries(off)).toBe(0);
+    expect(setCodexStreamRetries(off)).toBe(off);
+    expect(setCodexStreamRetries(off, 100)).toBe(source.replace("0x0c", "100"));
+    for (const invalid of [-2, 1.5, 101, NaN]) {
+      expect(setCodexStreamRetries(off, invalid)).toBe(off);
+    }
+  });
+
+  it.each([
+    "",
+    'model_provider = "openai"\n[model_providers.custom]\nname = "other"',
+    'model_provider = "notfound"\n[model_providers.custom]',
+    'model_provider = "custom"\nmodel_providers.custom = { name = "inline" }',
+    'model_provider = "custom"\n[model_providers.custom]\nstream_max_retries = "bad"',
+    'model_provider = "custom"\n[model_providers.custom]\nname = ',
+  ])("does not change built-ins or uneditable TOML (%s)", (text) => {
+    expect(codexStreamRetries(text)).toBeUndefined();
+    expect(setCodexStreamRetries(text, 8)).toBe(text);
+  });
+});
 
 describe("Codex TOML utils", () => {
   it("removes base_url line when set to empty", () => {

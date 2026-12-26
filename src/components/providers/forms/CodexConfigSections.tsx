@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import JsonEditor from "@/components/JsonEditor";
 import type { ProviderEditorInactiveField } from "@/lib/api/providers";
 import { InactiveFieldsPanel } from "./InactiveFieldsPanel";
+import { CodexStreamRetries } from "./CodexStreamRetries";
 import {
   extractCodexTopLevelInt,
   isCodexRemoteCompactionEnabled,
@@ -101,7 +102,7 @@ interface CodexConfigSectionProps {
   value: string;
   onChange: (value: string) => void;
   providerName?: string;
-  showRemoteCompaction?: boolean;
+  showCustomProviderOptions?: boolean;
   configError?: string;
   isProxyTakeover?: boolean;
   /** 行里保存着、但不随切换生效的全局设置（值是可以照抄的 TOML）。 */
@@ -115,7 +116,7 @@ export const CodexConfigSection: React.FC<CodexConfigSectionProps> = ({
   value,
   onChange,
   providerName,
-  showRemoteCompaction = true,
+  showCustomProviderOptions = true,
   configError,
   isProxyTakeover = false,
   inactiveFields = [],
@@ -253,7 +254,7 @@ export const CodexConfigSection: React.FC<CodexConfigSectionProps> = ({
         </label>
 
         <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
-          {showRemoteCompaction && (
+          {showCustomProviderOptions && (
             <label
               className="inline-flex cursor-pointer items-center gap-2 text-sm text-fg-2"
               title={t("codexConfig.remoteCompactionHint")}
@@ -301,6 +302,10 @@ export const CodexConfigSection: React.FC<CodexConfigSectionProps> = ({
           />
         </label>
       </div>
+
+      {showCustomProviderOptions && (
+        <CodexStreamRetries config={localValue} onChange={handleLocalChange} />
+      )}
 
       <JsonEditor
         id="codexConfig"

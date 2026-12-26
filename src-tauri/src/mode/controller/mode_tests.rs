@@ -5082,7 +5082,7 @@ async fn check_codex_proxy_compaction_preference(name: &str, capability: Option<
         let proxy = &doc["model_providers"]["custom"];
         assert_eq!(proxy["name"].as_str(), Some("custom"));
         assert!(proxy.get("capabilities").is_none());
-        assert!(proxy.get("stream_max_retries").is_none());
+        assert_eq!(proxy["stream_max_retries"].as_integer(), Some(8));
         assert!(proxy.get("stream_idle_timeout_ms").is_none());
         exit(&state, &AppType::Codex).await.unwrap();
     }
@@ -6564,6 +6564,47 @@ async fn codex_subscription_gpt_follows_the_route_one_m_toggle() {
     check(Some(800_000));
     ProviderService::update(&state, app.clone(), None, relay("")).unwrap();
     check(None);
+    exit(&state, &app).await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_subscription_stream_retries_follow_the_default_provider() {
+    let _home = Home::new();
+    let mut settings = crate::settings::get_settings();
+    settings.unify_codex_session_history = true;
+    crate::settings::update_settings(settings).unwrap();
+    let login = chatgpt("ws", "alice");
+    seed_codex("", Some(&login));
+    let _fake = fake_models(vec![official_list(&[])], CodexKeychainLogin::Missing, None);
+    let app = AppType::Codex;
+    let [relay, mut member, _] = codex_stack_rows();
+    let config = member.settings_config["config"].as_str().unwrap();
+    member.settings_config["config"] = json!(format!("{config}stream_max_retries = 2\n"));
+    let state = state_with(app.clone(), &[relay.clone(), member], "a").await;
+    let check = |limit: i64| {
+        let doc = codex_doc();
+        assert!(doc.get("stream_max_retries").is_none());
+        let table = &doc["model_providers"]["custom"];
+        assert_eq!(table["stream_max_retries"].as_integer(), Some(limit));
+        assert!(table.get("request_max_retries").is_none());
+        assert!(table.get("stream_idle_timeout_ms").is_none());
+        assert!(table.get("experimental_bearer_token").is_none());
+        assert!(catalog_slugs().iter().any(|id| id == "ccs--sub/gpt-6-sol"));
+        assert_eq!(codex_login_on_disk(), login);
+    };
+    enter(&state, &app, false).await.unwrap();
+    check(8);
+    enter(&state, &app, true).await.unwrap();
+    set_codex_member(&state, "deepseek", true).await;
+    check(8);
+    for limit in [0, 12] {
+        let mut edited = relay.clone();
+        let config = relay.settings_config["config"].as_str().unwrap();
+        edited.settings_config["config"] = json!(format!("{config}stream_max_retries = {limit}\n"));
+        ProviderService::update(&state, app.clone(), None, edited).unwrap();
+        check(limit);
+    }
     exit(&state, &app).await.unwrap();
 }
 

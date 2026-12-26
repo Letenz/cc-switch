@@ -1521,6 +1521,88 @@ export const extractCodexMultiAgentV2Total = (
 const TOML_INTEGER_SOURCE =
   "[+-]?\\d+(?:_\\d+)*|0x[\\da-fA-F_]+|0o[0-7_]+|0b[01_]+";
 
+// Codex retries the response stream itself. The field belongs to the selected
+// provider table, including when its ID contains dots or uses a quoted key.
+export const CODEX_DEFAULT_STREAM_RETRIES = 8;
+export const CODEX_MAX_STREAM_RETRIES = 100;
+const STREAM_RETRIES_KEY = "stream_max_retries";
+const STREAM_RETRIES_LINE = new RegExp(
+  `^(\\s*${tomlKeySource(STREAM_RETRIES_KEY)}\\s*=\\s*)(${TOML_INTEGER_SOURCE})(\\s*(?:#.*)?)$`,
+);
+
+function streamRetryField(config: string) {
+  const text = normalizeTomlText(config);
+  try {
+    const parsed = parseToml(text);
+    const id = parsed.model_provider;
+    if (typeof id !== "string" || !isCustomCodexModelProviderId(id)) return;
+    const providers: unknown = parsed.model_providers;
+    const table: unknown = isPlainObject(providers) ? providers[id] : undefined;
+    if (!isPlainObject(table)) return;
+    const value: unknown = table[STREAM_RETRIES_KEY];
+    const lines = text.split("\n");
+    const range = getTomlSectionRange(
+      lines,
+      tomlTableName("model_providers", id),
+    );
+    if (!range) return;
+    const index = findTomlLineInRange(
+      lines,
+      STREAM_RETRIES_LINE,
+      range.bodyStartIndex,
+      range.bodyEndIndex,
+    );
+    // Never append a duplicate key on an unsupported spelling or broken TOML.
+    if (
+      value !== undefined &&
+      (index < 0 ||
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < 0)
+    )
+      return;
+    return { lines, range, index, value };
+  } catch {
+    return undefined;
+  }
+}
+
+export function codexStreamRetries(config: string): number | undefined {
+  const field = streamRetryField(config);
+  if (!field) return undefined;
+  return Math.min(
+    field.value ?? CODEX_DEFAULT_STREAM_RETRIES,
+    CODEX_MAX_STREAM_RETRIES,
+  );
+}
+
+// Omitting retries fills in the default only when saving an unconfigured card.
+export function setCodexStreamRetries(
+  config: string,
+  retries?: number,
+): string {
+  const field = streamRetryField(config);
+  if (!field || (retries === undefined && field.value !== undefined))
+    return config;
+  const count = retries ?? CODEX_DEFAULT_STREAM_RETRIES;
+  if (!Number.isInteger(count) || count < 0 || count > CODEX_MAX_STREAM_RETRIES)
+    return config;
+  const { lines, range, index } = field;
+  if (index >= 0) {
+    lines[index] = lines[index].replace(
+      STREAM_RETRIES_LINE,
+      (_, prefix, _old, suffix) => `${prefix}${count}${suffix}`,
+    );
+  } else {
+    lines.splice(
+      getTomlSectionInsertIndex(lines, range),
+      0,
+      `${STREAM_RETRIES_KEY} = ${count}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 const tomlTopLevelIntPattern = (field: string) =>
   new RegExp(`^\\s*${field}\\s*=\\s*(${TOML_INTEGER_SOURCE})\\s*(?:#.*)?$`);
 
