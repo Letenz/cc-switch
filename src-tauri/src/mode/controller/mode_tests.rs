@@ -6497,6 +6497,78 @@ async fn codex_subscription_and_relay_keep_same_name_models_separate() {
 
 #[tokio::test]
 #[serial]
+async fn codex_subscription_gpt_follows_the_route_one_m_toggle() {
+    let _home = Home::new();
+    seed_codex("", Some(&chatgpt("ws", "alice")));
+    let mut models = native_models(&[("gpt-6.3-astra", 1), ("gpt-6.1-sol", 2), ("other", 3)]);
+    for model in &mut models {
+        model["context_window"] = json!(272_000);
+        model["max_context_window"] = json!(872_000);
+        model["auto_compact_token_limit"] = json!(244_800);
+    }
+    let _fake = fake_models(
+        vec![Fetch::Models { models, etag: None }],
+        CodexKeychainLogin::Missing,
+        None,
+    );
+    let relay = |extra| {
+        codex_native(
+            "relay",
+            "https://relay.example/v1",
+            extra,
+            Some(json!({"models":[{"model":"gpt-6.3-astra"}]})),
+        )
+    };
+    let app = AppType::Codex;
+    let [_, member, _] = codex_stack_rows();
+    let state = state_with(
+        app.clone(),
+        &[relay("model_context_window = 1000000\n"), member],
+        "relay",
+    )
+    .await;
+    let check = |expected_limit: Option<u64>| {
+        let catalog = codex_catalog();
+        let rows = catalog["models"].as_array().unwrap();
+        let find = |slug: &str| rows.iter().find(|row| row["slug"] == slug).unwrap();
+        for slug in ["ccs--sub/gpt-6.3-astra", "ccs--sub/gpt-6.1-sol"] {
+            let sub = find(slug);
+            if let Some(limit) = expected_limit {
+                assert_eq!(sub["context_window"], 1_000_000);
+                assert_eq!(sub["max_context_window"], 1_000_000);
+                assert_eq!(sub["auto_compact_token_limit"], limit);
+                for field in [
+                    "context_window",
+                    "max_context_window",
+                    "auto_compact_token_limit",
+                ] {
+                    assert_eq!(sub[field], find("gpt-6.3-astra")[field]);
+                }
+            } else {
+                assert_eq!(sub["context_window"], 272_000);
+                assert_eq!(sub["max_context_window"], 872_000);
+                assert_eq!(sub["auto_compact_token_limit"], 244_800);
+            }
+        }
+        assert_eq!(find("ccs--sub/other")["context_window"], 272_000);
+        assert!(codex_doc().get("model_context_window").is_none());
+        assert!(codex_doc().get("model_auto_compact_token_limit").is_none());
+    };
+    enter(&state, &app, false).await.unwrap();
+    check(Some(900_000));
+    enter(&state, &app, true).await.unwrap();
+    set_codex_member(&state, "deepseek", true).await;
+    check(Some(900_000));
+    let custom = relay("model_context_window = 1000000\nmodel_auto_compact_token_limit = 800000\n");
+    ProviderService::update(&state, app.clone(), None, custom).unwrap();
+    check(Some(800_000));
+    ProviderService::update(&state, app.clone(), None, relay("")).unwrap();
+    check(None);
+    exit(&state, &app).await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
 async fn codex_subscription_follows_client_login_and_respects_pausing() {
     let _home = Home::new();
     let login = chatgpt("ws", "alice");

@@ -21,6 +21,7 @@ use crate::app_config::AppType;
 use crate::codex_config::{
     apply_codex_auto_review_model, codex_bundled_models_loaded, codex_stack_third_party_rows,
     plan_codex_stack_catalog, CodexCatalogRow, CodexStackCatalogMember, CodexStackRoute,
+    RowWindows,
 };
 use crate::codex_config::{
     codex_auth_has_credential_login_material, codex_config_auth_store_mode,
@@ -829,8 +830,8 @@ pub(crate) fn plan(
         {
             // A card with just a default model doesn't normally need a catalog.
             // Materialize its own row first so adding [sub] never changes the default.
+            let config_text = projection.catalog_input_text();
             if catalog.is_none() {
-                let config_text = projection.catalog_input_text();
                 let models = codex_stack_third_party_rows(&CodexCatalogRow {
                     settings: &provider.settings_config,
                     config_text: &config_text,
@@ -845,7 +846,8 @@ pub(crate) fn plan(
                 }
             }
             if let Some(catalog) = &mut catalog {
-                let models = append_subscription_rows(catalog, rows, !stack.is_empty());
+                let windows = RowWindows::of(&config_text);
+                let models = append_subscription_rows(catalog, rows, !stack.is_empty(), &windows);
                 if !models.is_empty() {
                     subscription = Some(CodexSubscription {
                         login_digest: crate::live::engine::sha256_hex(identity.as_bytes()),
@@ -912,9 +914,14 @@ pub(crate) fn plan(
     })
 }
 
-/// Preserve the account's native capabilities. Only the picker label and
-/// client-facing ID differ from the upstream model. Keep third-party IDs intact.
-fn append_subscription_rows(catalog: &mut Value, rows: &[Value], stacked: bool) -> Vec<String> {
+/// Keep the account's native capabilities except for explicit client options.
+/// Apply overrides only to the published copies, never to the official cache.
+fn append_subscription_rows(
+    catalog: &mut Value,
+    rows: &[Value],
+    stacked: bool,
+    windows: &RowWindows,
+) -> Vec<String> {
     let Some(entries) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
         return Vec::new();
     };
@@ -942,6 +949,7 @@ fn append_subscription_rows(catalog: &mut Value, rows: &[Value], stacked: bool) 
             continue;
         }
         let mut entry = row.clone();
+        windows.apply_subscription_1m(&mut entry);
         entry["slug"] = Value::String(alias);
         label_subscription(&mut entry, model);
         priority = priority.saturating_add(1);

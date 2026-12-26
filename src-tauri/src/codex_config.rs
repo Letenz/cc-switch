@@ -3870,25 +3870,35 @@ fn apply_codex_responses_lite(
 }
 
 /// 一家行里配置的窗口类全局键（见 [`sink_row_windows`]）。
-struct RowWindows {
+pub(crate) struct RowWindows {
     window: Option<u64>,
     limit: Option<u64>,
 }
 
 impl RowWindows {
-    fn of(config_text: &str) -> Self {
+    pub(crate) fn of(config_text: &str) -> Self {
         Self {
             window: extract_codex_top_level_u64(config_text, "model_context_window"),
             limit: extract_codex_top_level_u64(config_text, "model_auto_compact_token_limit"),
         }
     }
+
+    /// 只共享默认供应商的「1M 上下文窗口」开关。其他窗口值只属于该供应商。
+    pub(crate) fn apply_subscription_1m(&self, entry: &mut Value) {
+        if self.window == Some(1_000_000)
+            && entry["slug"]
+                .as_str()
+                .is_some_and(|slug| slug.starts_with("gpt-"))
+        {
+            sink_row_windows(entry, self, true);
+        }
+    }
 }
 
 /// 把一家行里的窗口类全局键写进它自己的行：`model_context_window` 写成行的窗口，
-/// `model_auto_compact_token_limit` 写成行的压缩点。第三方行没有压缩点时写窗口的 90%
-/// （Codex 自己的默认也是 90%，写出来是为了不受别的来源影响）；官方原生行只写行里
-/// 明确配置的值，其余保持原样。
-fn sink_row_windows(entry: &mut Value, windows: &RowWindows, third_party: bool) {
+/// `model_auto_compact_token_limit` 写成行的压缩点。第三方行和启用 1M 的订阅 GPT
+/// 未指定压缩点时按窗口的 90% 重算，避免沿用旧窗口的压缩点。
+fn sink_row_windows(entry: &mut Value, windows: &RowWindows, derive_limit: bool) {
     let Some(obj) = entry.as_object_mut() else {
         return;
     };
@@ -3897,7 +3907,7 @@ fn sink_row_windows(entry: &mut Value, windows: &RowWindows, third_party: bool) 
         obj.insert("max_context_window".to_string(), json!(window));
     }
     let limit = windows.limit.or_else(|| {
-        third_party
+        derive_limit
             .then(|| obj.get("context_window").and_then(Value::as_u64))
             .flatten()
             .filter(|window| *window > 0)
